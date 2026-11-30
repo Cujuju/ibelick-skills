@@ -1,3 +1,5 @@
+![Skills](assets/cover.png)
+
 # Skills
 
 Making things with agents.
