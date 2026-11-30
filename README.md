@@ -16,6 +16,7 @@ From a local checkout, run `npx skills add .` in the repo root.
 
 ## Skills
 
+- [session-reels](skills/session-reels/SKILL.md) — Turn past coding-agent sessions into a swipeable feed of short reels.
 - [filming-software](skills/filming-software/SKILL.md) — Make product films with camera moves, hard cuts, and frame-by-frame rendering.
 - [photographing-software](skills/photographing-software/SKILL.md) — Make photographic images of software on realistic device screens.
 - [device-frames](skills/device-frames/SKILL.md) — Frame screenshots, videos, and live mockups in device hardware.
