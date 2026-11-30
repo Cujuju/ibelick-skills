@@ -1,30 +1,28 @@
 // Turns a Session into a Reel: a short vertical video, as a list of timed scenes. Deterministic:
-// the same session (and the same notes) always cut the same reel. The edit:
-//   1. Open on the result: the finished screen, with the title.
-//   2. The ask: the first prompt, as typed.
-//   3. What changed, chapter by chapter: each follow-up ask, then its outcome over its screen.
-//      A little code as proof, right after the outcome it backs: a diff, or tests that went from
-//      failing to passing.
-//   4. Close on the list of what changed, and one quiet line of numbers.
+// the same session (and the same notes) always cut the same reel.
 //
-// Outcomes are words about results ("Right-click menus on the timeline"). The best ones are
-// written by the agent running the skill and passed in as `notes`; without notes, they are
-// guessed from the opening sentence of the agent's last reply in each chapter.
+// A reel is made to be shown to people, and a transcript is private, so a reel holds only what was
+// chosen for it: the words in the notes, the screens, and numbers. Nothing anyone typed, ran or
+// committed is shown because a rule picked it. Without notes a reel is its title, its screens and
+// its numbers. The edit:
+//   1. The result: the finished screen, with the title.
+//   2. The ask, when the notes quote it.
+//   3. What changed: each outcome over its screen, after the ask the notes quote for it, and the
+//      diff the notes name as proof. Tests, when a failing run later passed.
+//   4. What changed, as a list, and one quiet line of numbers.
 
 import type { Beat, Session } from './parse.ts'
 
-export type FileStat = { file: string; added: number; removed: number }
+export type Focus = [number, number, number, number] // x, y, w, h as fractions of a screen
+
 export type Scene = { start: number; dur: number } & (
   | { kind: 'hero'; image: number | null; title: string }
   | { kind: 'ask'; text: string }
-  | { kind: 'outcome'; ask: string; text: string; image: number | null; before: number | null; focus: [number, number, number, number] | null }
-  | { kind: 'files'; files: FileStat[]; count: number; added: number; removed: number }
+  | { kind: 'outcome'; ask: string; text: string; image: number | null; before: number | null; focus: Focus | null }
   | { kind: 'diff'; file: string; added: number; removed: number; lines: string[] }
   | { kind: 'shot'; image: number }
-  | { kind: 'terminal'; lines: { command: string; label: string; ok: boolean }[] }
-  | { kind: 'tests'; passed: number; failed: number; recovered: boolean }
-  | { kind: 'commit'; message: string }
-  | { kind: 'outro'; title: string; outcomes: string[]; stats: { label: string; value: number; unit?: 'ms' | '+' | '−' }[] }
+  | { kind: 'tests'; passed: number; failed: number }
+  | { kind: 'outro'; title: string; outcomes: string[]; workMs: number; prompts: number; added: number; removed: number }
 )
 export type SceneKind = Scene['kind']
 // A scene before it is placed on the timeline
@@ -45,16 +43,16 @@ export type Reel = {
 // What the agent running the skill writes after reading `reel.ts digest`
 export type Notes = {
   title?: string // replaces the session title
-  ask?: string // the opening ask, shortened
-  heroHold?: number // seconds on the opening screen
+  ask?: string // the opening ask, quoted: the person's own words, shortened
   hero?: number // screenshot ref to open on; default: the fullest one from the end of the session
+  heroHold?: number // seconds on the opening screen
   outcomes: {
     chapter: number // from the digest
     text: string // the result, in a few words: "Right-click menus on the timeline"
     image?: number | null // screenshot ref to show it over; null for none; default: the chapter's last
     before?: number | null // a screenshot of the same view before the change, to fade from
-    focus?: [number, number, number, number] // part of the screen to ease in on: x, y, w, h as fractions
-    ask?: string // the ask, shortened to the person's own key words; '' hides it
+    focus?: Focus // part of the screen to ease in on
+    ask?: string // the ask that led to it, quoted
     hold?: number // seconds on screen, when it needs longer than usual
     proof?: string // a file (or the end of its path) whose diff follows this outcome
   }[]
@@ -62,14 +60,16 @@ export type Notes = {
 
 export type ReelOptions = {
   maxSeconds?: number // 40 by default
-  screens?: boolean // false: no screenshots at all, for reels shared without a screen-by-screen review
+  screens?: boolean // false: no screenshots
   notes?: Notes
 }
 
 // Seconds per scene. Long enough to read a line, short enough to feel like a feed.
-const DUR = { hero: 2.8, outcome: 3.4, beforeAfter: 4.4, textOnly: 2.6, files: 2.4, diff: 2.6, shot: 1.8, terminal: 2.4, tests: 2.2, commit: 2 }
+const DUR = { hero: 2.8, outcome: 3.4, beforeAfter: 4.4, textOnly: 2.6, diff: 2.6, shot: 2.4, tests: 2.2 }
 const outroDur = (n: number) => Math.min(6, 3 + n * 0.6)
 const MAX_OUTCOMES = 6
+const MAX_DIFFS = 2
+const MAX_SHOTS = 6
 const MIN_IMAGE_BYTES = 6000 // icons and 1px captures are not screens
 
 export const fmtDuration = (ms: number) => {
@@ -99,8 +99,8 @@ const plain = (s: string) =>
     .replace(/^#+\s*/gm, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
 
-// A guess at a chapter's outcome: the opening sentence of the agent's last reply, when it states
-// a result. Replies that open with an instruction, a question or a plan say nothing about one.
+// A guess at a chapter's outcome, offered to whoever writes the notes and never shown in a reel: the
+// opening sentence of the agent's last reply, when it states a result.
 export function outcomeOf(reply: string, max = 80): string {
   let s = plain(reply).split(/\n\s*\n/)[0].replace(/\s+/g, ' ').trim()
   s = s.replace(/^(?:perfect|great|done|okay|ok|sure|all set|got it|excellent|nice|alright)\b[!.,:;—–-]*\s*/i, '')
@@ -124,21 +124,8 @@ export function outcomeOf(reply: string, max = 80): string {
   return sentence(s.length > max ? clip(s, max) : s)
 }
 
-// A prompt as it can be quoted: pasted blocks are placeholders, not words someone said
-export function quotable(prompt: string, n: number): string {
-  const said = prompt
-    .replace(/\[pasted \d+ lines?\]/g, ' ')
-    .replace(/(?:\b(?:in|on|at)\s+)?(?:https?:\/\/)?localhost[^\s,]*,?/gi, ' ') // an address is not what was asked
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (said.replace(/[^\p{L}\p{N}]/gu, '').length < 4) return ''
-  if (said.length <= n) return sentence(said)
-  // Too long: stop at the last full clause that fits, before cutting a thought with an ellipsis
-  const stops = [...said.slice(0, n).matchAll(/[,;:.!?](?=\s)/g)].map((m) => m.index).filter((i) => i >= 20)
-  return sentence(stops.length ? said.slice(0, stops.at(-1)) : clip(said, n))
-}
-
 type Shot = Extract<Beat, { kind: 'image' }>
+type Edit = Extract<Beat, { kind: 'edit' }>
 
 export type Chapter = {
   index: number
@@ -152,6 +139,7 @@ export type Chapter = {
   removed: number
   files: string[]
   changes: { file: string; added: number; removed: number }[] // per file, biggest first
+  diffs: Edit[]
   shots: Shot[]
   tests: { ok: boolean; passed: number; failed: number }[]
   commits: string[]
@@ -163,7 +151,7 @@ const isScreen = (b: Beat): b is Shot => b.kind === 'image' && b.from === 'tool'
 // Each prompt opens a chapter. Beats before the first prompt belong to the first chapter.
 export function chapters(session: Session, screens = true): Chapter[] {
   const out: Chapter[] = []
-  const open = (ask: string, t: number) => out.push({ index: out.length, ask, t0: t, t1: t, reply: '', outcome: '', edits: 0, added: 0, removed: 0, files: [], changes: [], shots: [], tests: [], commits: [], chore: false })
+  const open = (ask: string, t: number) => out.push({ index: out.length, ask, t0: t, t1: t, reply: '', outcome: '', edits: 0, added: 0, removed: 0, files: [], changes: [], diffs: [], shots: [], tests: [], commits: [], chore: false })
   for (const b of session.beats) {
     if (b.kind === 'prompt') {
       open(b.text, b.t)
@@ -175,6 +163,7 @@ export function chapters(session: Session, screens = true): Chapter[] {
     if (b.kind === 'say') c.reply = b.text
     if (b.kind === 'edit') {
       c.edits++
+      c.diffs.push(b)
       c.added += b.added
       c.removed += b.removed
       if (!c.files.includes(b.file)) c.files.push(b.file)
@@ -206,189 +195,153 @@ function diffWindow(hunk: string[], max = 18): string[] {
   return hunk.slice(best, best + max)
 }
 
-// Code worth showing builds something: what is on screen is mostly additions
-const builds = (e: Edit) => {
-  const w = diffWindow(e.hunk)
-  return w.filter((l) => l.startsWith('+')).length >= 4 && w.filter((l) => l.startsWith('-')).length * 3 <= w.filter((l) => l.startsWith('+')).length
-}
 const biggest = (list: Edit[]) => list.reduce<Edit | null>((b, e) => (!b || e.added > b.added ? e : b), null)
 
-// How interesting a command is to watch run.
-const COMMAND_RANK: [RegExp, number][] = [
-  [/\b(build|tsc|vite build|next build|cargo build|xcodebuild)\b/, 3],
-  [/\b(npm|pnpm|yarn|bun) (i|install|add)\b/, 2],
-  [/\b(git (push|merge|checkout -b|switch -c)|gh pr)\b/, 3],
-  [/\b(curl|ffmpeg|node|python3?|npx)\b/, 1],
-]
-const commandRank = (c: string) => COMMAND_RANK.reduce((s, [re, n]) => (re.test(c) ? Math.max(s, n) : s), 0)
+type Pick = { chapter: Chapter; text: string; ask: string; image: number | null; before: number | null; focus: Focus | null; hold?: number; proof: Draft[] }
 
-type Placed = { t: number; scene: Draft }
-type Edit = Extract<Beat, { kind: 'edit' }>
-type Pick = { chapter: Chapter; text: string; image: number | null; before: number | null; focus: [number, number, number, number] | null; ask?: string; proof?: string; hold?: number }
+const between = (n: unknown, low: number, high: number): n is number => typeof n === 'number' && n >= low && n <= high
+const seconds = (n: unknown) => (between(n, 1, 10) ? n : undefined)
+const validFocus = (f: unknown): Focus | null => (Array.isArray(f) && f.length === 4 && f.every((n) => between(n, 0, 1)) && f[2] > 0 && f[3] > 0 ? (f as Focus) : null)
+
+// The result: the screen the notes name, or the fullest view among the last quarter. Area beats
+// bytes: a tight crop of one button can be heavy, a whole page is what was built.
+function heroOf(shots: Shot[], wanted?: number): Shot | null {
+  const named = wanted === undefined ? undefined : shots.find((s) => s.ref === wanted)
+  if (named) return named
+  const fullness = (s: Shot) => s.w * s.h * 1e3 + s.bytes / 1e3 + s.t / 1e9
+  return shots.slice(Math.floor(shots.length * 0.75)).reduce<Shot | null>((best, s) => (!best || fullness(s) >= fullness(best) ? s : best), null)
+}
+
+// A chapter's own picture: its last screen, unless that is the opening shot and it has another
+function pictureOf(c: Chapter, hero: Shot | null): number | null {
+  const last = c.shots.at(-1)
+  return (last && hero && last.ref === hero.ref && c.shots.length > 1 ? c.shots.at(-2) : last)?.ref ?? null
+}
+
+function outcomesOf(notes: Notes, chs: Chapter[], hero: Shot | null, known: Set<number>): Pick[] {
+  const valid = (ref: number | null | undefined) => (ref != null && known.has(ref) ? ref : null)
+  return notes.outcomes
+    .filter((o) => o.text?.trim() && chs[o.chapter])
+    .sort((a, b) => a.chapter - b.chapter)
+    .map((o) => ({
+      chapter: chs[o.chapter],
+      text: sentence(o.text.trim().replace(/\.$/, '')),
+      ask: sentence(o.ask?.trim() ?? ''),
+      image: o.image === undefined ? pictureOf(chs[o.chapter], hero) : valid(o.image),
+      before: valid(o.before),
+      focus: validFocus(o.focus),
+      hold: seconds(o.hold),
+      proof: [],
+    }))
+}
+
+// Which outcome a moment belongs to: the first one told at or after its chapter, so an outcome
+// also covers the untold chapters merged into it
+const tellerOf = (picks: Pick[], chapter: number) => picks.find((p) => p.chapter.index >= chapter)
+
+// The diffs the notes name, right after their outcome, and only those
+function addDiffs(picks: Pick[], notes: Notes, chs: Chapter[]) {
+  let left = MAX_DIFFS
+  for (const o of notes.outcomes) {
+    const pick = picks.find((p) => p.chapter.index === o.chapter && p.text === sentence(o.text.trim().replace(/\.$/, '')))
+    if (!o.proof || !pick || !left) continue
+    const covered = chs.filter((c) => tellerOf(picks, c.index)?.chapter === pick.chapter).flatMap((c) => c.diffs)
+    const e = biggest(covered.filter((x) => x.hunk.length > 3 && x.added > 0 && x.file.endsWith(o.proof!)))
+    if (!e) continue
+    left--
+    pick.proof.push({ kind: 'diff', dur: DUR.diff, file: e.file, added: e.added, removed: e.removed, lines: diffWindow(e.hunk) })
+  }
+}
+
+// Tests, only when a failing run later passed: two numbers, and the chapter they ended in
+function testsOf(chs: Chapter[]): { chapter: number; scene: Draft } | null {
+  const runs = chs.flatMap((c) => c.tests.map((x) => ({ ...x, chapter: c.index })))
+  const at = runs.findLastIndex((x) => x.ok && x.passed > 0)
+  const red = runs.slice(0, Math.max(0, at)).filter((x) => !x.ok)
+  if (at < 0 || !red.length) return null
+  return { chapter: runs[at].chapter, scene: { kind: 'tests', dur: DUR.tests, passed: runs[at].passed, failed: Math.max(1, ...red.map((x) => x.failed)) } }
+}
+
+const durOf = (p: Pick) => p.hold ?? (p.image === null ? DUR.textOnly : p.before !== null ? DUR.beforeAfter : DUR.outcome)
+const sum = (d: { dur: number }[]) => d.reduce((s, x) => s + x.dur, 0)
+
+// Fit the length: proof goes first, then text-only outcomes, then the earliest ones
+function fit(picks: Pick[], maxSeconds: number, fixed: number): Pick[] {
+  const kept = [...picks]
+  const total = () => fixed + kept.reduce((s, p) => s + durOf(p) + sum(p.proof), 0) + outroDur(kept.length)
+  while (total() > maxSeconds) {
+    const proven = kept.findLast((p) => p.proof.length)
+    if (!proven) break
+    proven.proof.pop()
+  }
+  while (kept.length > MAX_OUTCOMES || (kept.length && total() > maxSeconds)) {
+    const i = kept.findIndex((p) => p.image === null)
+    kept.splice(i >= 0 ? i : 0, 1)
+  }
+  return kept
+}
 
 export function storyboard(session: Session, opts: ReelOptions = {}): Reel {
   const maxSeconds = opts.maxSeconds ?? 40
-  const screens = opts.screens !== false
-  const beats = session.beats
-  const chs = chapters(session, screens)
+  const { notes } = opts
+  const chs = chapters(session, opts.screens !== false)
   const shots = chs.flatMap((c) => c.shots)
-  const known = new Set(screens ? beats.filter((b): b is Shot => b.kind === 'image').map((b) => b.ref) : [])
-  const prompts = beats.filter((b): b is Extract<Beat, { kind: 'prompt' }> => b.kind === 'prompt')
-  const title = clip(opts.notes?.title || session.title || prompts[0]?.text || 'A session', 64)
+  const known = new Set(opts.screens === false ? [] : session.beats.flatMap((b) => (b.kind === 'image' ? [b.ref] : [])))
+  const hero = heroOf(shots, notes?.hero)
+  const title = clip(notes?.title || session.title || session.project, 64)
 
-  // The result: the fullest view among the last quarter of the session's screens. Area beats
-  // bytes: a tight crop of one button can be heavy, a whole page is what was built.
-  const tail = shots.slice(Math.floor(shots.length * 0.75))
-  const fullness = (s: Shot) => (s.w && s.h ? s.w * s.h : 0) * 1e3 + s.bytes / 1e3 + s.t / 1e9
-  const chosen = opts.notes?.hero
-  const hero = (chosen !== undefined && shots.find((s) => s.ref === chosen)) || tail.reduce<Shot | null>((best, s) => (!best || fullness(s) >= fullness(best) ? s : best), null)
+  const opening: Draft[] = [{ kind: 'hero', dur: seconds(notes?.heroHold) ?? DUR.hero, image: hero?.ref ?? null, title }]
+  const ask = sentence(clip(notes?.ask ?? '', 170))
+  if (ask) opening.push({ kind: 'ask', dur: Math.min(4, Math.max(1.9, 1.2 + ask.length * 0.018)), text: ask })
 
-  const seconds = (n: unknown) => (typeof n === 'number' && n >= 1 && n <= 10 ? n : undefined)
-  const opening: Draft[] = [{ kind: 'hero', dur: seconds(opts.notes?.heroHold) ?? DUR.hero, image: hero?.ref ?? null, title }]
-  const text = opts.notes?.ask !== undefined ? sentence(opts.notes.ask) : (prompts[0] ? quotable(prompts[0].text, 170) : '')
-  if (text) {
-    opening.push({ kind: 'ask', dur: Math.min(4, Math.max(1.9, 1.2 + text.length * 0.018)), text })
-  }
+  let picks: Pick[] = notes ? outcomesOf(notes, chs, hero, known) : []
+  if (notes) addDiffs(picks, notes, chs)
+  const tests = testsOf(chs)
+  const backed = tests && tellerOf(picks, tests.chapter)
+  if (tests && backed) backed.proof.push(tests.scene)
+  picks = fit(picks, maxSeconds, sum(opening))
 
-  // A chapter's own picture: its last screen, unless that is the opening shot and it has another
-  const pictureOf = (c: Chapter) => {
-    const last = c.shots.at(-1)
-    if (last && hero && last.ref === hero.ref && c.shots.length > 1) return c.shots.at(-2)!.ref
-    return last?.ref ?? null
-  }
-  const valid = (ref: number | null | undefined) => (ref != null && known.has(ref) ? ref : null)
-
-  const validFocus = (f: unknown): Pick['focus'] =>
-    Array.isArray(f) && f.length === 4 && f.every((n) => typeof n === 'number' && n >= 0 && n <= 1) && f[2] > 0 && f[3] > 0 ? (f as Pick['focus']) : null
-
-  // The outcomes: from the notes when given, otherwise guessed from each chapter that did work
-  const picks: Pick[] = opts.notes?.outcomes?.length
-    ? opts.notes.outcomes
-        .filter((o) => o.text?.trim() && chs[o.chapter])
-        .sort((a, b) => a.chapter - b.chapter)
-        .map((o) => ({ chapter: chs[o.chapter], text: sentence(o.text.trim().replace(/\.$/, '')), image: o.image === undefined ? pictureOf(chs[o.chapter]) : valid(o.image), before: valid(o.before), focus: validFocus(o.focus), ask: o.ask, proof: o.proof, hold: seconds(o.hold) }))
-    : // A chapter with a screen but no clear outcome still tells its part: its ask, over its screen
-      // (not the first chapter, whose ask is already on screen, and not the opening shot again)
-      chs.filter((c) => !c.chore && (c.outcome || (c.index > 0 && quotable(c.ask, 90) && c.shots.length && pictureOf(c) !== hero?.ref))).map((c) => ({ chapter: c, text: c.outcome, image: pictureOf(c), before: null, focus: null }))
-  const outcomeDur = (p: Pick) => p.hold ?? (p.image === null ? DUR.textOnly : p.before !== null ? DUR.beforeAfter : DUR.outcome)
-
-  // Proof belongs to an outcome and follows it. With notes: the diffs they name, at most two.
-  // Without: one diff, from the told chapter with the biggest addition. Tests follow the outcome
-  // they back, only when a failing run later passed. Nothing suitable means no proof.
-  const edits = beats.filter((b): b is Edit => b.kind === 'edit' && b.hunk.length > 3 && b.added > 0)
-  const chapterAt = (t: number) => Math.max(0, chs.findLastIndex((c) => c.t0 <= t))
-  // The chapters an outcome covers: its own, and the untold ones merged into it
-  const covers = (i: number, t: number) => {
-    const from = i > 0 ? picks.slice(0, i).findLast((q) => q.chapter !== picks[i].chapter)?.chapter.index ?? -1 : -1
-    const c = chapterAt(t)
-    return c > from && c <= picks[i].chapter.index
-  }
-  const diffOf = (e: Edit): Draft => ({ kind: 'diff', dur: DUR.diff, file: e.file, added: e.added, removed: e.removed, lines: diffWindow(e.hunk) })
-  const proof = new Map<Pick, Draft[]>()
-  const addProof = (p: Pick, d: Draft) => proof.set(p, [...(proof.get(p) ?? []), d])
-  if (opts.notes) {
-    let left = 2
-    picks.forEach((p, i) => {
-      const named = p.proof ? biggest(edits.filter((e) => e.file.endsWith(p.proof!) && covers(i, e.t))) : null
-      if (named && left-- > 0) addProof(p, diffOf(named))
-    })
-  } else {
-    const e = biggest(edits.filter((x) => builds(x) && picks.some((p) => p.chapter.index === chapterAt(x.t))))
-    const p = e && picks.find((q) => q.chapter.index === chapterAt(e.t))
-    if (e && p) addProof(p, diffOf(e))
-  }
-  const tests = beats.filter((b): b is Extract<Beat, { kind: 'test' }> => b.kind === 'test')
-  const green = tests.filter((x) => x.ok && x.passed > 0).at(-1)
-  const recovered = !!green && tests.some((x) => !x.ok && x.t < green.t)
-  const testScene = (g: NonNullable<typeof green>): Draft => ({
-    kind: 'tests',
-    dur: DUR.tests,
-    passed: g.passed,
-    failed: Math.max(0, ...tests.filter((x) => !x.ok && x.t < g.t).map((x) => x.failed)),
-    recovered,
-  })
-  if (green && recovered) {
-    const i = picks.findLastIndex((_, j) => covers(j, green.t))
-    if (i >= 0) addProof(picks[i], testScene(green))
-  }
-
-  // Fit the length: proof goes first, then text-only outcomes, then the earliest ones
-  const fixed = opening.reduce((s, x) => s + x.dur, 0)
-  const sum = (d: Draft[]) => d.reduce((s, x) => s + x.dur, 0)
-  const total = () => fixed + picks.reduce((s, p) => s + outcomeDur(p) + sum(proof.get(p) ?? []), 0) + outroDur(picks.length)
-  while (total() > maxSeconds && [...proof.keys()].some((p) => picks.includes(p))) proof.delete([...proof.keys()].at(-1)!)
-  while (picks.length > MAX_OUTCOMES || (picks.length && total() > maxSeconds)) {
-    const i = picks.findIndex((p) => p.image === null)
-    picks.splice(i >= 0 ? i : 0, 1)
-  }
-
-  const told: Draft[] = []
-  picks.forEach((p, i) => {
-    // Two outcomes of one ask: quote it once
-    const again = i > 0 && picks[i - 1].chapter === p.chapter
-    const quoted = p.ask !== undefined ? sentence(p.ask) : (p.chapter.index > 0 && !again ? quotable(p.chapter.ask, 90) : '')
-    told.push({ kind: 'outcome', dur: outcomeDur(p), ask: quoted, text: p.text, image: p.image, before: p.before, focus: p.focus })
-    told.push(...(proof.get(p) ?? []))
-  })
-  const middle: Placed[] = []
-
-  // No outcome to tell (one silent chapter, or nothing that reads as a result): show the work
+  const middle: Draft[] = []
+  for (const p of picks) middle.push({ kind: 'outcome', dur: durOf(p), ask: p.ask, text: p.text, image: p.image, before: p.before, focus: p.focus }, ...p.proof)
   if (!picks.length) {
-    let budget = maxSeconds - total()
-    const add = (t: number, scene: Draft) => {
-      if (scene.dur > budget) return
-      middle.push({ t, scene })
-      budget -= scene.dur
+    // Nothing written about it: its screens speak, the last of each chapter
+    let budget = maxSeconds - sum(opening) - outroDur(0)
+    const take = chs.flatMap((c) => c.shots.slice(-1)).filter((s) => s !== hero).slice(-MAX_SHOTS)
+    for (const d of [...take.map((s): Draft => ({ kind: 'shot', dur: DUR.shot, image: s.ref })), ...(tests ? [tests.scene] : [])]) {
+      if (d.dur > budget) continue
+      middle.push(d)
+      budget -= d.dur
     }
-    const strongest = biggest(edits.filter(builds))
-    if (strongest) add(strongest.t, diffOf(strongest))
-    if (green) add(green.t, testScene(green))
-    if (session.files.length >= 2) add(-1, { kind: 'files', dur: DUR.files, files: session.files.slice(0, 8), count: session.files.length, added: session.added, removed: session.removed })
-    const commands = beats.filter((b): b is Extract<Beat, { kind: 'command' }> => b.kind === 'command' && b.command.length > 2)
-    if (commands.length >= 3) {
-      const picked = [...commands].sort((a, b) => commandRank(b.command) + (b.description ? 1 : 0) - commandRank(a.command) - (a.description ? 1 : 0) || a.t - b.t).slice(0, 5).sort((a, b) => a.t - b.t)
-      add(picked[0].t, { kind: 'terminal', dur: DUR.terminal, lines: picked.map((c) => ({ command: c.command, label: c.description, ok: c.ok })) })
-    }
-    const commits = beats.filter((b): b is Extract<Beat, { kind: 'commit' }> => b.kind === 'commit')
-    if (commits.length) add(commits.at(-1)!.t, { kind: 'commit', dur: DUR.commit, message: clip(commits.at(-1)!.message, 90) })
-    const extra = chs.flatMap((c) => c.shots.slice(-2)).filter((s) => s !== hero).slice(-6)
-    for (const s of extra) add(s.t, { kind: 'shot', dur: DUR.shot, image: s.ref })
   }
-  middle.sort((a, b) => a.t - b.t)
 
-  const scenes: Draft[] = [...opening, ...told, ...middle.map((m) => m.scene)]
-  scenes.push({
-    kind: 'outro',
-    dur: outroDur(picks.length),
-    title,
-    outcomes: picks.filter((p) => p.text).slice(-5).map((p) => p.text),
-    stats: [
-      { label: 'working', value: session.activeMs || session.wallMs, unit: 'ms' },
-      { label: session.prompts === 1 ? 'prompt' : 'prompts', value: session.prompts },
-      { label: 'lines added', value: session.added, unit: '+' },
-      { label: 'lines removed', value: session.removed, unit: '−' },
-      { label: session.files.length === 1 ? 'file' : 'files', value: session.files.length },
-      { label: 'tool calls', value: session.toolCalls },
-    ],
-  })
-
-  let start = 0
-  const timed = scenes.map((s) => {
-    const out = { ...s, start } as Scene
-    start += s.dur
-    return out
-  })
-  const images = [
-    ...new Set(
-      timed.flatMap((s) => {
-        if (s.kind === 'shot') return [s.image]
-        if (s.kind === 'hero' && s.image !== null) return [s.image]
-        if (s.kind === 'outcome') return [s.image, s.before].filter((r): r is number => r !== null)
-        return []
-      }),
-    ),
+  const drafts: Draft[] = [
+    ...opening,
+    ...middle,
+    { kind: 'outro', dur: outroDur(picks.length), title, outcomes: picks.slice(-5).map((p) => p.text), workMs: session.activeMs || session.wallMs, prompts: session.prompts, added: session.added, removed: session.removed },
   ]
-  return { id: session.id, title, project: session.project, w: 1080, h: 1920, fps: 30, duration: start, scenes: timed, images }
+  let start = 0
+  const scenes = drafts.map((d) => {
+    const scene = { ...d, start } as Scene
+    start += d.dur
+    return scene
+  })
+  const images = new Set<number>()
+  for (const s of scenes) for (const ref of s.kind === 'outcome' ? [s.image, s.before] : s.kind === 'hero' || s.kind === 'shot' ? [s.image] : []) if (ref !== null) images.add(ref)
+  return { id: session.id, title, project: session.project, w: 1080, h: 1920, fps: 30, duration: start, scenes, images: [...images] }
+}
+
+// Every word a reel shows, scene by scene, for reviewing it before it leaves the machine
+export function wordsOf(reel: Reel): string[] {
+  const out: string[] = []
+  for (const s of reel.scenes) {
+    if (s.kind === 'hero') out.push(s.title)
+    if (s.kind === 'ask') out.push(`“${s.text}”`)
+    if (s.kind === 'outcome') out.push(...(s.ask ? [`“${s.ask}”`] : []), s.text)
+    if (s.kind === 'diff') out.push(`${s.file} +${s.added} −${s.removed}`, ...s.lines)
+    if (s.kind === 'tests') out.push(`${s.failed} tests failing, ${s.passed} passing`)
+    if (s.kind === 'outro') out.push(`${fmtDuration(s.workMs)} of work, ${s.prompts} prompts, +${s.added} −${s.removed}`)
+  }
+  return [...new Set(out.filter((l) => l.trim()))]
 }
 
 export function sceneAt(reel: Reel, t: number): { scene: Scene; local: number; index: number } {

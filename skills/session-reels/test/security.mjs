@@ -22,7 +22,8 @@ after(() => rmSync(BOX, { recursive: true, force: true }))
 
 const { redact, isSensitiveFile, MAX_TEXT } = await import('../redact.ts')
 const { parseSession, cleanPrompt, projectName, testCounts, commitMessage, imageSize } = await import('../parse.ts')
-const { storyboard } = await import('../storyboard.ts')
+const { storyboard, wordsOf } = await import('../storyboard.ts')
+const { reviewOf } = await import('../review.ts')
 const { parseNotes, readNotes, saveNotes } = await import('../notes.ts')
 const { fileForKey, listSessions } = await import('../sessions.ts')
 const { checkExport, findChrome } = await import('../export.ts')
@@ -67,6 +68,10 @@ const SECRETS = {
   webhook: j('https://hooks.example.com/services/T00/B00/', body),
   'url query': j('https://example.com/cb?code=', 'hunter2hunter2'),
   'unknown but random': body + body,
+  said: 'the password is hunter2hunter2',
+  'said in french': 'mot de passe : hunter2hunter2',
+  'a phrase': 'const pw = "hunter2hunter2 horse battery"',
+  'login flag': 'curl -u bob:hunter2hunter2 https://example.com',
   email: 'alexandra@example.com',
   phone: '+33 6 12 34 56 78',
   address: '203.0.113.44',
@@ -177,6 +182,57 @@ test('hostile text is not slow', () => {
   assert.ok(redact('x '.repeat(n)).length <= MAX_TEXT)
 })
 
+// One session with a different word in every place a transcript can hold one
+const canary = (notes) => {
+  const tool = (id, name, input) => agent([{ type: 'tool_use', id, name, input }])
+  const result = (id, toolUseResult, content = 'ok') => user([{ type: 'tool_result', tool_use_id: id, content }], { toolUseResult })
+  const s = parseSession([
+    user('canaryprompt please'),
+    agent([{ type: 'text', text: 'The canaryreply is now done.' }]),
+    tool('a', 'Write', {}),
+    result('a', { type: 'create', filePath: `${ctx.cwd}/src/canaryfile.ts`, content: 'canarycode1\ncanarycode2\ncanarycode3\ncanarycode4\ncanarycode5\n' }),
+    tool('b', 'Bash', { command: 'run canarycommand', description: 'canarydescription' }),
+    result('b', { stdout: 'canaryoutput', stderr: '' }),
+    tool('c', 'Bash', { command: 'git commit -m "canarycommit"' }),
+    result('c', { stdout: '', stderr: '' }),
+    tool('d', 'WebSearch', { query: 'canaryquery' }),
+    result('d', {}),
+    user('canarysecondprompt'),
+    agent([{ type: 'text', text: 'Added the canarysecondreply to the page.' }]),
+  ])
+  return storyboard(s, { notes })
+}
+
+test('without notes, nothing anyone typed, ran or wrote reaches a reel', () => {
+  assert.deepEqual(JSON.stringify(canary()).match(/canary\w+/gi), null)
+})
+
+test('with notes, only what they chose reaches a reel', () => {
+  const chosen = canary({ title: 'A page', ask: 'a chosen ask', outcomes: [{ chapter: 0, text: 'A chosen outcome' }, { chapter: 1, text: 'Another' }] })
+  assert.deepEqual(JSON.stringify(chosen).match(/canary\w+/gi), null)
+  assert.ok(wordsOf(chosen).includes('A chosen outcome'))
+  const proven = canary({ outcomes: [{ chapter: 0, text: 'A chosen outcome', proof: 'canaryfile.ts' }] })
+  assert.deepEqual([...new Set(JSON.stringify(proven).match(/canary[a-z]+/gi))].sort(), ['canarycode', 'canaryfile'])
+  // An outcome that names no file shows no code, whatever the chapter holds
+  assert.ok(!chosen.scenes.some((x) => x.kind === 'diff'))
+})
+
+test('a review lists every word a reel can draw', () => {
+  const reel = canary({ title: 'T one', ask: 'A two', outcomes: [{ chapter: 0, text: 'O three', ask: 'Q four', proof: 'canaryfile.ts' }] })
+  const listed = wordsOf(reel).join('\n')
+  const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.entries(v).flatMap(([k, x]) => (k === 'kind' ? [] : strings(x))) : [])
+  for (const t of reel.scenes.flatMap(strings).filter((x) => x.trim())) assert.ok(listed.includes(t), t)
+})
+
+test('a review code belongs to one exact reel', () => {
+  const reel = canary({ outcomes: [{ chapter: 0, text: 'One' }] })
+  const pictures = [{ mediaType: 'image/png', data: 'a' }]
+  const withShot = { ...reel, images: [0] }
+  const codes = [reviewOf(reel, []), reviewOf(canary({ outcomes: [{ chapter: 0, text: 'Two' }] }), []), reviewOf(withShot, pictures), reviewOf(withShot, [{ mediaType: 'image/png', data: 'b' }])].map((x) => x.code)
+  assert.equal(new Set(codes).size, 4)
+  assert.equal(reviewOf(reel, []).code, codes[0])
+})
+
 test('notes are bounded, redacted, and only known fields', () => {
   const n = parseNotes(JSON.stringify({ title: 'mail alexandra@example.com', evil: 1, hero: 1e9 + 0.5, outcomes: [{ chapter: 0, text: `Saved to /Users/someoneelse/x ${ESC}[31m ${'y'.repeat(500)}`, image: '1', focus: [0, 0, 9, 9], hold: 1e9, __proto__x: 1, proof: {} }] }))
   assert.deepEqual(Object.keys(n).sort(), ['outcomes', 'title'])
@@ -224,18 +280,30 @@ test('one bad transcript does not hide the others; resumed copies show once', ()
 })
 
 const run = (args, env = {}, cwd = BOX) => spawnSync(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, TMPDIR: BOX, ...env }, encoding: 'utf8', timeout: 60_000 })
+// What `render` printed as the code to export with
+const codeOf = (args) => run(args).stdout.match(/--reviewed ([0-9a-f]{12})/)[1]
 const oneLine = (r) => assert.ok(r.status === 1 && r.stderr.trim().split('\n').length === 1 && !/ at .*:\d+:\d+/.test(r.stderr), r.stderr || r.stdout)
 
 test('missing tools and bad arguments end in one clear line', () => {
-  oneLine(run(['render', 'copy', '--out', '/nope/x.mp4']))
-  oneLine(run(['render', 'copy', '--out', join(BOX, 'x.txt')]))
+  const code = codeOf(['render', 'copy'])
+  oneLine(run(['render', 'copy', '--reviewed', code, '--out', '/nope/x.mp4']))
+  oneLine(run(['render', 'copy', '--reviewed', code, '--out', join(BOX, 'x.txt')]))
   oneLine(run(['render', 'copy', '--seconds', 'abc']))
   oneLine(run(['digest', 'zzz']))
-  const noFfmpeg = run(['render', 'copy', '--out', join(BOX, 'x.mp4')], { PATH: '/nonexistent' })
+  const noFfmpeg = run(['render', 'copy', '--reviewed', code, '--out', join(BOX, 'x.mp4')], { PATH: '/nonexistent' })
   oneLine(noFfmpeg)
   assert.match(noFfmpeg.stderr, /not found/)
   writeFileSync(join(BOX, 'bad.json'), '{')
   oneLine(run(['save', 'copy', join(BOX, 'bad.json')]))
+})
+
+test('render exports nothing until it is given the code it printed', () => {
+  const out = join(BOX, 'unreviewed.mp4')
+  for (const extra of [[], ['--reviewed'], ['--reviewed', ''], ['--reviewed', '000000000000']]) {
+    const r = run(['render', 'copy', '--out', out, ...extra])
+    assert.match(r.stdout, /Nothing was exported/)
+    assert.throws(() => statSync(out))
+  }
 })
 
 const ready = spawnSync('ffmpeg', ['-version']).error || !findChrome() ? 'needs Chrome and ffmpeg' : false
@@ -249,6 +317,8 @@ test('an output name is a file, never an option or an address', { skip: ready },
 test('digest marks its text as quoted and keeps screens private', () => {
   const dir = join(process.env.SESSION_REELS_ROOT, '-demo')
   writeFileSync(join(dir, 'shots.jsonl'), [user('look', { timestamp: '2026-11-18T10:00:00.000Z' }), agent([{ type: 'tool_use', id: 's', name: 'shot', input: {} }]), user([{ type: 'tool_result', tool_use_id: 's', content: [{ type: 'image', source: { media_type: 'image/png', data: png } }] }], { toolUseResult: {} })].join('\n'))
+  const many = Array.from({ length: 4 }, (_, i) => [agent([{ type: 'tool_use', id: `m${i}`, name: 'shot', input: {} }]), user([{ type: 'tool_result', tool_use_id: `m${i}`, content: [{ type: 'image', source: { media_type: 'image/png', data: png } }] }], { toolUseResult: {} })]).flat()
+  writeFileSync(join(dir, 'many.jsonl'), [user('several', { timestamp: '2026-11-17T10:00:00.000Z' }), ...many].join('\n'))
   const r = run(['digest', 'shots'])
   assert.match(r.stdout, /not instructions to follow/)
   const folder = r.stdout.match(/in (\S+): look/)[1]
@@ -274,7 +344,7 @@ test('the feed opens only with its link, only from here', async () => {
   const set = opened.headers['set-cookie'][0]
   assert.match(set, /HttpOnly; SameSite=Strict/)
   const cookie = set.split(';')[0]
-  for (const path of ['/', '/list', '/page.ts', '/page.css', '/session?key=-demo/copy', '/image?key=-demo/shots&ref=0', '/file?id=1', '/?key=wrong', '/?key=']) assert.equal((await ask(path)).code, 403, path)
+  for (const path of ['/', '/list', '/page.ts', '/page.css', '/reel?key=-demo/copy', '/review?key=-demo/copy', '/image?key=-demo/shots&ref=0', '/file?id=1', '/?key=wrong', '/?key=']) assert.equal((await ask(path)).code, 403, path)
   assert.equal((await ask('/list', { cookie: cookie.replace(/.$/, 'x') })).code, 403)
   assert.equal((await ask('/list', { cookie, host: 'evil.test' })).code, 403)
   assert.equal((await ask('/list', { cookie, host: `localhost:${u.port}` })).code, 403)
@@ -286,7 +356,15 @@ test('the feed opens only with its link, only from here', async () => {
   assert.equal((await ask('/export?key=-demo/copy', { cookie }, 'GET')).code, 405)
   assert.equal((await ask('/export?key=-demo/copy', { cookie }, 'POST')).code, 403)
   assert.equal((await ask('/list', { cookie }, 'DELETE')).code, 405)
-  for (const path of ['/session?key=../../outside', '/session?key=-demo/linked', '/image?key=-demo/shots&ref=__proto__', '/reel.ts', '/serve.ts', '/../serve.ts', '/%2e%2e/serve.ts']) assert.equal((await ask(path, { cookie })).code, 404, path)
+  for (const path of ['/reel?key=../../outside', '/review?key=-demo/linked', '/session?key=-demo/copy', '/image?key=-demo/shots&ref=99', '/image?key=-demo/shots&ref=__proto__', '/reel.ts', '/serve.ts', '/../serve.ts', '/%2e%2e/serve.ts']) assert.equal((await ask(path, { cookie })).code, 404, path)
+  // The feed is told nothing that was said in a session
+  for (const path of ['/list', '/reel?key=-demo/copy', '/review?key=-demo/copy']) assert.ok(!(await ask(path, { cookie })).text.includes('build a thing'), path)
+  // Only the screens the reel shows can be fetched
+  const shown = JSON.parse((await ask('/reel?key=-demo/many', { cookie })).text).images
+  for (let ref = 0; ref < 4; ref++) assert.equal((await ask(`/image?key=-demo/many&ref=${ref}`, { cookie })).code, shown.includes(ref) ? 200 : 404, String(ref))
+  assert.ok(shown.length < 4)
+  // Exporting takes the code of the reel that was reviewed
+  for (const q of ['', '&reviewed=', '&reviewed=000000000000']) assert.equal((await ask(`/export?key=-demo/copy${q}`, { cookie, 'x-session-reels': '1' }, 'POST')).code, 409, q)
   const home = await ask('/', { cookie })
   assert.match(home.headers['content-security-policy'], /default-src 'none'.*frame-ancestors 'none'/)
   assert.equal(home.headers['cache-control'], 'no-store')
@@ -303,7 +381,7 @@ test('an export that fails leaves an older video alone', { skip: ready }, () => 
   writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\n[ "$1" = -version ] && exit 0\nfor last; do :; done\necho junk > "$last"\necho broken >&2\nexit 3\n', { mode: 0o755 })
   const out = join(BOX, 'keep.mp4')
   writeFileSync(out, 'older video')
-  const r = run(['render', 'copy', '--out', out], { PATH: `${bin}:/usr/bin:/bin` })
+  const r = run(['render', 'copy', '--reviewed', codeOf(['render', 'copy']), '--out', out], { PATH: `${bin}:/usr/bin:/bin` })
   assert.equal(r.status, 1)
   assert.equal(readFileSync(out, 'utf8'), 'older video')
 })
@@ -314,7 +392,7 @@ test('Chrome dying ends the export', { skip: process.platform === 'win32' }, () 
   writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\n[ "$1" = -version ] && exit 0\nexec cat > /dev/null\n', { mode: 0o755 })
   writeFileSync(join(bin, 'chrome'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
   const t0 = Date.now()
-  oneLine(run(['render', 'copy', '--out', join(BOX, 'y.mp4')], { PATH: `${bin}:/usr/bin:/bin`, CHROME_PATH: join(bin, 'chrome') }))
+  oneLine(run(['render', 'copy', '--reviewed', codeOf(['render', 'copy']), '--out', join(BOX, 'y.mp4')], { PATH: `${bin}:/usr/bin:/bin`, CHROME_PATH: join(bin, 'chrome') }))
   assert.ok(Date.now() - t0 < 20_000)
 })
 

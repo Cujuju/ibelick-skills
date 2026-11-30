@@ -4,7 +4,7 @@
 // screenshots pinned in like photos in a notebook. Nothing bold, nothing loud.
 // The motion: opacity only. One scene fades out, the next fades in; screenshots move slowly or not at all.
 
-import { fmtDuration, sceneAt, type Reel, type Scene } from './storyboard.ts'
+import { fmtDuration, sceneAt, type Focus, type Reel, type Scene } from './storyboard.ts'
 
 // t: seconds into the scene, for a picture that moves
 export type Assets = { image: (ref: number, t: number) => CanvasImageSource | null }
@@ -135,8 +135,6 @@ function photo(ctx: Ctx, x: number, y: number, w: number, h: number, draw: () =>
   ctx.stroke()
 }
 
-type Focus = [number, number, number, number] // x, y, w, h as fractions of the screenshot
-
 // The whole screenshot, fitted and still. With a focus, it opens whole and eases in on that part.
 function picture(ctx: Ctx, img: CanvasImageSource, p: number, box = MEDIA, focus: Focus | null = null) {
   const [w, h] = size(img)
@@ -205,43 +203,6 @@ function outcome(ctx: Ctx, _reel: Reel, s: Of<'outcome'>, t: number, a: Assets) 
   ctx.restore()
 }
 
-function files(ctx: Ctx, _reel: Reel, s: Of<'files'>, t: number) {
-  const h = note(ctx, `Touched ${s.count} file${s.count === 1 ? '' : 's'}`, t)
-  ctx.save()
-  soften(ctx, settle(t, 0.05))
-  ctx.textBaseline = 'top'
-  ctx.font = TYPE.small
-  ctx.fillStyle = C.add
-  const plus = `+${s.added.toLocaleString('en-US')}`
-  ctx.fillText(plus, SAFE.left, NOTE_Y + h + 8)
-  ctx.fillStyle = C.del
-  ctx.fillText(`−${s.removed.toLocaleString('en-US')}`, SAFE.left + ctx.measureText(plus).width + 18, NOTE_Y + h + 8)
-  ctx.restore()
-  // The files arrive one after another, each settling in
-  const list = s.files.slice(0, 7)
-  list.forEach((f, i) => {
-    const y = MEDIA.y + i * 110
-    ctx.save()
-    soften(ctx, settle(t, 0.3 + i * 0.12))
-    ctx.textBaseline = 'top'
-    const slash = f.file.lastIndexOf('/')
-    ctx.font = TYPE.note
-    ctx.letterSpacing = '-0.4px'
-    ctx.fillStyle = C.ink
-    const name = fit(ctx, f.file.slice(slash + 1), TEXT_W - 220)
-    ctx.fillText(name, SAFE.left, y)
-    const nameW = ctx.measureText(name).width
-    ctx.font = TYPE.small
-    ctx.letterSpacing = '0px'
-    ctx.fillStyle = C.faint
-    ctx.fillText(fit(ctx, slash >= 0 ? f.file.slice(0, slash) : '', TEXT_W - nameW - 240, true), SAFE.left + nameW + 18, y + 11)
-    ctx.textAlign = 'right'
-    ctx.fillStyle = C.dim
-    ctx.fillText(`+${f.added} −${f.removed}`, RIGHT, y + 11)
-    ctx.restore()
-  })
-}
-
 function diff(ctx: Ctx, _reel: Reel, s: Of<'diff'>, t: number) {
   const { x, y: top, w } = MEDIA
   const lh = 42
@@ -306,31 +267,7 @@ function mark(ctx: Ctx, x: number, y: number, ok: boolean) {
   }
 }
 
-// What was run, written down as a list: why first, then the command, small and faint
-function terminal(ctx: Ctx, _reel: Reel, s: Of<'terminal'>, t: number) {
-  const lh = 140
-  const step = Math.min(0.5, (s.dur - 0.8) / s.lines.length)
-  s.lines.forEach((l, i) => {
-    const y = NOTE_Y + i * lh
-    ctx.save()
-    soften(ctx, settle(t, 0.05 + i * step))
-    ctx.textBaseline = 'top'
-    mark(ctx, SAFE.left + 7, y + 25, l.ok)
-    ctx.font = TYPE.note
-    ctx.letterSpacing = '-0.4px'
-    ctx.fillStyle = C.ink
-    ctx.fillText(fit(ctx, l.label || l.command, TEXT_W - 44), SAFE.left + 40, y)
-    if (l.label) {
-      ctx.font = TYPE.codeSmall
-      ctx.letterSpacing = '0px'
-      ctx.fillStyle = C.faint
-      ctx.fillText(fit(ctx, l.command, TEXT_W - 44), SAFE.left + 40, y + 62)
-    }
-    ctx.restore()
-  })
-}
-
-// One line, like a note in a margin. A recovered run reads as a correction: the failing count,
+// One line, like a note in a margin. It reads as a correction: the failing count,
 // then the passing one written beneath it.
 function tests(ctx: Ctx, _reel: Reel, s: Of<'tests'>, t: number) {
   const y = NOTE_Y
@@ -346,16 +283,8 @@ function tests(ctx: Ctx, _reel: Reel, s: Of<'tests'>, t: number) {
     ctx.restore()
   }
   const plural = (n: number) => `${n} test${n === 1 ? '' : 's'}`
-  if (s.recovered) {
-    line(`${plural(s.failed || 1)} failing`, false, y, 0.05, C.dim)
-    line(`${plural(s.passed)} passing`, true, y + 100, 1.0)
-  } else line(`${plural(s.passed)} passing`, true, y, 0.05)
-}
-
-function commit(ctx: Ctx, _reel: Reel, s: Of<'commit'>, t: number) {
-  const y = NOTE_Y
-  note(ctx, 'Committed', t, { color: C.dim, y })
-  note(ctx, s.message, t, { font: 'big', y: y + 80, lines: 5, at: 0.35 })
+  line(`${plural(s.failed)} failing`, false, y, 0.05, C.dim)
+  line(`${plural(s.passed)} passing`, true, y + 100, 1.0)
 }
 
 // What changed, as a short list, then one quiet line of numbers
@@ -373,16 +302,12 @@ function outro(ctx: Ctx, _reel: Reel, s: Of<'outro'>, t: number) {
     ctx.restore()
     y += rows.length * LH.note + 28
   })
-  const get = (label: string) => s.stats.find((x) => x.label.startsWith(label))
-  const time = s.stats.find((x) => x.unit === 'ms')
-  const prompts = get('prompt')
-  const add = s.stats.find((x) => x.unit === '+')
-  const del = s.stats.find((x) => x.unit === '−')
-  const parts: [string, string][] = []
-  if (time) parts.push([`${fmtDuration(time.value)} of work`, C.dim])
-  if (prompts) parts.push([`${prompts.value} ${prompts.value === 1 ? 'prompt' : 'prompts'}`, C.dim])
-  if (add) parts.push([`+${add.value.toLocaleString('en-US')}`, C.add])
-  if (del) parts.push([`−${del.value.toLocaleString('en-US')}`, C.del])
+  const parts: [string, string][] = [
+    [`${fmtDuration(s.workMs)} of work`, C.dim],
+    [`${s.prompts} ${s.prompts === 1 ? 'prompt' : 'prompts'}`, C.dim],
+    [`+${s.added.toLocaleString('en-US')}`, C.add],
+    [`−${s.removed.toLocaleString('en-US')}`, C.del],
+  ]
   y += s.outcomes.length ? 36 : 0
   ctx.save()
   soften(ctx, settle(t, 0.45 + s.outcomes.length * 0.14))
@@ -414,23 +339,14 @@ function drawScene(ctx: Ctx, reel: Reel, scene: Scene, local: number, assets: As
     case 'outcome':
       outcome(ctx, reel, scene, local, assets)
       break
-    case 'files':
-      files(ctx, reel, scene, local)
-      break
     case 'diff':
       diff(ctx, reel, scene, local)
       break
     case 'shot':
       shot(ctx, reel, scene, local, assets)
       break
-    case 'terminal':
-      terminal(ctx, reel, scene, local)
-      break
     case 'tests':
       tests(ctx, reel, scene, local)
-      break
-    case 'commit':
-      commit(ctx, reel, scene, local)
       break
     case 'outro':
       outro(ctx, reel, scene, local)

@@ -179,7 +179,6 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
   let activeMs = 0
   let toolCalls = 0
   let imageCount = 0
-  let firstPrompt = ''
   // Fallback when the transcript has no turn durations: time between events, idle gaps capped
   let gapMs = 0
   let lastMs = NaN
@@ -262,7 +261,6 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
         if (NOT_A_PROMPT.test(raw.trimStart())) continue
         const text = r(cleanPrompt(raw))
         if (!text) continue
-        if (!firstPrompt) firstPrompt = text
         beats.push({ kind: 'prompt', t, text })
       }
       if (b.type === 'image') image(t, b, 'user')
@@ -340,7 +338,7 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
   return {
     id,
     project: r(projectName(ctx.cwd, ctx.home)).slice(0, 60),
-    title: r(title) || shortTitle(firstPrompt),
+    title: r(title).replace(/\s+/g, ' ').slice(0, 120),
     start,
     end,
     wallMs: Number.isFinite(t0) ? tEnd - t0 : 0,
@@ -356,21 +354,6 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
   }
 }
 
-// A prompt used as a title reads like a request ("can you help me build a…"). Drop the lead-in,
-// keep what comes after a short "new tool i want:" style preamble, cut on a word, capitalise.
-export function shortTitle(prompt: string): string {
-  let s = prompt.replace(/\s+/g, ' ').trim()
-  const colon = s.indexOf(':')
-  if (colon > 0 && colon < 48 && s.length - colon > 16) s = s.slice(colon + 1).trim()
-  s = s.replace(/^(?:(?:hey|hi|ok|okay|so|please|pls|can you|could you|would you|help me|i want to|i'd like to|i need to|let's|lets|we need to|now)[\s,]+)+/i, '')
-  s = s.replace(/[\s,]+(?:can you|could you|please|pls|thanks|thx)\b.*$/i, '')
-  if (s.length > 56) {
-    const cut = s.slice(0, 55)
-    s = cut.slice(0, Math.max(cut.lastIndexOf(' '), 30)).replace(/[,;:.\s]+$/, '') + '…'
-  }
-  return s.charAt(0).toUpperCase() + s.slice(1)
-}
-
 // "/Users/x/code/my-app" -> "my-app"; worktrees and scratch dirs read as their parent. The home
 // folder itself is "home", since its name is the person's account name.
 export function projectName(cwd: string, home = ''): string {
@@ -382,8 +365,15 @@ export function projectName(cwd: string, home = ''): string {
   return cwd.split('/').filter(Boolean).pop() ?? 'session'
 }
 
-// A summary small enough to list hundreds of sessions: no beats, no images.
-export type SessionSummary = Omit<Session, 'beats' | 'images' | 'files'> & { files: number; images: number; edits: number; firstPrompt: string }
+// A summary small enough to list hundreds of sessions: no beats, no images, and none of the words
+// typed in it. `opening` only tells two copies of one session from two sessions.
+export type SessionSummary = Omit<Session, 'beats' | 'images' | 'files'> & { files: number; images: number; edits: number; opening: string }
+
+function fingerprint(s: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0
+  return h.toString(36)
+}
 
 export function summarize(s: Session): SessionSummary {
   const { beats, images: _i, files, ...rest } = s
@@ -392,6 +382,6 @@ export function summarize(s: Session): SessionSummary {
     files: files.length,
     images: beats.filter((b) => b.kind === 'image').length,
     edits: beats.filter((b) => b.kind === 'edit').length,
-    firstPrompt: (beats.find((b) => b.kind === 'prompt') as { text: string } | undefined)?.text ?? '',
+    opening: fingerprint((beats.find((b) => b.kind === 'prompt') as { text: string } | undefined)?.text ?? ''),
   }
 }

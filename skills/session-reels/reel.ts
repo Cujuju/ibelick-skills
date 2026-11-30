@@ -3,7 +3,8 @@
 //   reel.ts digest <id>             one session as chapters, with its screens saved to look at
 //   reel.ts save <id> notes.json    keep the outcomes written for it
 //   reel.ts open                    the feed, in the browser (runs until stopped; --no-browser)
-//   reel.ts render <id>             one reel as MP4 (--out, --seconds 40, --no-screens, --notes file)
+//   reel.ts render <id>             what one reel shows, to review; with --reviewed <code>, its MP4
+//                                   (--out, --seconds 40, --no-screens, --notes file)
 //   reel.ts check                   cut every local session and report anything odd
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { parseNotes, readNotes, saveNotes } from './notes.ts'
 import { projectName } from './parse.ts'
 import { redact } from './redact.ts'
+import { reviewOf } from './review.ts'
 import { safeName } from './serve.ts'
 import { fileForKey, listSessions, loadSession } from './sessions.ts'
 import { chapters, fmtDuration, storyboard, type Notes } from './storyboard.ts'
@@ -49,7 +51,7 @@ const number = (name: string, d: number, min: number, max: number) => {
 }
 const has = (name: string) => rest.includes(`--${name}`)
 const target = () => {
-  const t = rest.find((a, i) => !a.startsWith('--') && !rest[i - 1]?.match(/^--(out|seconds|project|limit|notes)$/)) ?? 'latest'
+  const t = rest.find((a, i) => !a.startsWith('--') && !rest[i - 1]?.match(/^--(out|seconds|project|limit|notes|reviewed)$/)) ?? 'latest'
   if (t.endsWith('.jsonl') && existsSync(t)) return t
   const all = listSessions()
   const key = t === 'latest' ? all.find((s) => s.edits > 0)?.key : all.find((s) => s.key.split('/')[1].startsWith(t))?.key
@@ -88,6 +90,16 @@ const warn = (session: ReturnType<typeof loadSession>, notes: Notes, reel: Retur
   const shown = reel.scenes.filter((s) => s.kind === 'outcome').length
   if (shown < notes.outcomes.length) say(`${shown} of ${notes.outcomes.length} outcomes fit; raise --seconds or merge some`)
 }
+// Into a new private folder unless one is given, so nobody else can have prepared or can read it
+const saveScreens = (session: ReturnType<typeof loadSession>, refs: number[]): string => {
+  const dir = (cmd === 'digest' && flag('out')) || mkdtempSync(join(tmpdir(), 'session-reel-screens-'))
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  for (const ref of refs) {
+    const img = session.images[ref]
+    if (img) writeFileSync(join(dir, `${ref}.${img.mediaType.split('/')[1]}`), Buffer.from(img.data, 'base64'), { mode: 0o600 })
+  }
+  return dir
+}
 const cut = () => {
   const session = loadSession(target())
   const notes = flag('notes') ? notesFrom(flag('notes')) : readNotes(session.id)
@@ -103,7 +115,7 @@ if (!cmd || cmd === 'list') {
   const project = has('all') ? '' : flag('project', all.some((s) => s.project === here) ? here : '')
   const rows = all.filter((s) => !project || s.project === project).slice(0, number('limit', 20, 1, 1000))
   for (const s of rows)
-    console.log([s.start.slice(0, 16).replace('T', ' '), s.id.slice(0, 8), readNotes(s.id) ? 'notes' : '     ', s.project.padEnd(18), fmtDuration(s.activeMs).padStart(7), `${s.images} img`.padStart(8), s.title.slice(0, 50)].join('  '))
+    console.log([s.start.slice(0, 16).replace('T', ' '), s.id.slice(0, 8), readNotes(s.id) ? 'notes' : '     ', s.project.padEnd(18), fmtDuration(s.activeMs).padStart(7), `${s.images} img`.padStart(8), (readNotes(s.id)?.title || s.title).slice(0, 50)].join('  '))
   if (!rows.length) console.log('No sessions found in ~/.claude/projects.')
 } else if (cmd === 'open') {
   const { openBrowser, startFeed } = await import('./serve.ts')
@@ -124,30 +136,41 @@ if (!cmd || cmd === 'list') {
   console.log(`Saved ${notes.outcomes.length} outcomes for "${notes.title || session.title}". The feed and render use them.`)
 } else if (cmd === 'render') {
   const r = cut()
+  const review = reviewOf(r.reel, r.session.images)
+  if (flag('reviewed') !== review.code) {
+    if (has('reviewed')) console.log('This reel is not the one that was reviewed. Review it again:\n')
+    console.log(describe(r))
+    console.log('\nEvery word it shows:')
+    for (const w of review.words) console.log(`  ${w}`)
+    if (review.images.length) {
+      const dir = saveScreens(r.session, review.images)
+      console.log(`\nEvery screen it shows is in ${dir}. Screens are not redacted: look at each one.`)
+    }
+    console.log(`\nNothing was exported. Once the person has seen all of it and says yes:\n  ${SELF} ${argv.filter((a, i) => a !== '--reviewed' && argv[i - 1] !== '--reviewed').join(' ')} --reviewed ${review.code}`)
+    process.exit(0)
+  }
   const out = flag('out', `reel-${safeName(r.session.project)}-${r.session.id.slice(0, 8)}.mp4`)
-  console.log(describe(r))
   const { renderMp4 } = await import('./export.ts')
   const stop = new AbortController()
   process.once('SIGINT', () => stop.abort())
   const t0 = Date.now()
-  await renderMp4(r.reel, r.session.images, out, (done, total) => {
-    if (done % 30 === 0 || done === total) process.stdout.write(`\rrendering ${Math.round((done / total) * 100)}%`)
-  }, stop.signal)
+  await renderMp4(
+    r.reel,
+    r.session.images,
+    out,
+    (done, total) => {
+      if (done % 30 === 0 || done === total) process.stdout.write(`\rrendering ${Math.round((done / total) * 100)}%`)
+    },
+    stop.signal,
+  )
   console.log(`\n${out}  ${(statSync(out).size / 1e6).toFixed(1)} MB, 1080×1920, ${Math.round((Date.now() - t0) / 1000)}s to render`)
-  if (r.reel.images.length) console.log('It shows screenshots as they were captured: watch it before sharing, or re-run with --no-screens.')
 } else if (cmd === 'digest') {
   // The session, chapter by chapter, for the agent to read and write outcome notes from
   const session = loadSession(target())
   const chs = chapters(session)
   // Screens go to disk so they can be looked at before one is chosen
-  // a new private folder unless one is given, so nobody else can have prepared or can read it
   const shots = chs.flatMap((c) => c.shots)
-  const dir = flag('out') || (shots.length ? mkdtempSync(join(tmpdir(), 'session-reel-screens-')) : '')
-  if (shots.length) mkdirSync(dir, { recursive: true, mode: 0o700 })
-  for (const s of shots) {
-    const img = session.images[s.ref]
-    if (img) writeFileSync(join(dir, `${s.ref}.${img.mediaType.split('/')[1]}`), Buffer.from(img.data, 'base64'), { mode: 0o600 })
-  }
+  const dir = shots.length ? saveScreens(session, shots.map((x) => x.ref)) : ''
   const mins = (ms: number) => `${Math.round(ms / 60000)}m`
   const oneLine = (s: string, n: number) => {
     const t = s.replace(/```[\s\S]*?```/g, ' ').replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim()
@@ -173,16 +196,6 @@ if (!cmd || cmd === 'list') {
   const draft: Notes = { title: session.title, outcomes: chs.filter((c) => !c.chore && c.outcome).map((c) => ({ chapter: c.index, text: c.outcome })) }
   console.log(`Draft notes to rewrite, then: ${SELF} save ${session.id.slice(0, 8)} notes.json\n`)
   console.log(JSON.stringify(draft, null, 2))
-} else if (cmd === 'build') {
-  const r = cut()
-  const out = flag('out', `reel-${r.session.id.slice(0, 8)}`)
-  mkdirSync(join(out, 'images'), { recursive: true })
-  for (const ref of r.reel.images) {
-    const img = r.session.images[ref]
-    if (img) writeFileSync(join(out, 'images', `${ref}.${img.mediaType.split('/')[1]}`), Buffer.from(img.data, 'base64'), { mode: 0o600 })
-  }
-  writeFileSync(join(out, 'reel.json'), JSON.stringify(r.reel, null, 2))
-  console.log(`${describe(r)}\n→ ${out}/reel.json`)
 } else if (cmd === 'check') {
   // Every session through the full cut: catches parser drift (a transcript format change shows up
   // as sessions with tool calls but no prompts) and storyboard rules that break on real data.
@@ -210,5 +223,5 @@ if (!cmd || cmd === 'list') {
   console.log(`${all.length} sessions checked, ${bad} with problems`)
   process.exit(bad ? 1 : 0)
 } else {
-  console.log('usage: reel.ts [--all] | digest <id> | save <id> notes.json | open | render <id> | build <id> | check')
+  console.log('usage: reel.ts [--all] | digest <id> | save <id> notes.json | open | render <id> [--reviewed code] | check')
 }

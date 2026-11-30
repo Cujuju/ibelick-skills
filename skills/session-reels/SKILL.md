@@ -23,10 +23,9 @@ export also needs Chrome and ffmpeg.
    - Write `notes.json` in a temp folder, then `R save <id> notes.json`. Fix what it warns about.
 3. **Open:** run `R open` in the background. It opens the feed in their browser, on this repo.
 
-Reply in under 10 lines: the link exactly as printed (it carries a key), one line per reel you wrote notes for, and the controls (↑/↓
-swipe, space pauses, `r` replays, paper plane exports MP4). The link works until the command
-stops. Screenshots appear as captured: name anything private you saw, and say to watch a video
-before sharing it.
+Reply in under 10 lines: the link exactly as printed (it carries a key), one line per reel you
+wrote notes for, and the controls (↑/↓ swipe, space pauses, `r` replays, paper plane exports).
+The link works until the command stops. Name anything private you saw in the screens.
 
 ## Notes
 
@@ -52,9 +51,11 @@ Only when they help:
 - **`before`**: the same view before the change, to fade from.
 - **`focus`**: the part to ease in on, `[x, y, w, h]` as fractions.
 - **`proof`**: a file whose diff follows the outcome. At most two per reel.
-- **`ask`**: the prompt, shortened to a verbatim run of their words; `""` hides it.
+- **`ask`**: the prompt that led to it, as a verbatim run of their words (also next to `title`).
 
-Without notes, a reel guesses its outcomes from the agent's replies. Fine, but plainer.
+A reel shows only what notes choose, plus its title, screens and numbers. So choose as if strangers
+will read it: no names, clients, addresses, internal URLs, keys or figures, and no screen or diff
+that holds any. Without notes, a reel has no words but its title.
 
 ## Look
 
@@ -67,19 +68,19 @@ Notes from someone making something. If you change `render.ts` or `page.ts`, kee
 - Never: bold, all caps, eyebrow labels, counters, gradients, dark overlays, blur, word-by-word
   text, or another company's or product's name.
 
-## Also
+## Exporting
 
-| Want | Run |
-| --- | --- |
-| One MP4, no feed | `R render <id>` (`--seconds 25`, `--out file`) |
-| A video without screenshots | `R render <id> --no-screens` |
-| Proof it reads every session | `R check`, after a Claude Code update |
+Nothing is exported unseen. In the feed, the paper plane lists every word and screen first. From
+here, `R render <id>` prints the same list and a code and exports nothing. **Show the person the
+whole list and the screens, and wait for their yes** before running it again with
+`--reviewed <code>`. Never approve it for them. A reel that changed needs a new review.
 
-**Private:** transcripts are read on this machine and never uploaded. The feed answers only the
-link it printed, on this machine, until it stops. Text and notes are redacted, but that can miss
-things, and **screenshots are not redacted**. Never upload a reel, a screenshot or a transcript
-yourself; sharing is the person's choice, after watching.
+`--no-screens` leaves the screens out, `--seconds 25` shortens it, `--out file.mp4` names it.
+
+**Private:** transcripts are read on this machine and never uploaded. Redaction is a backstop that
+misses things, and **screens are not redacted**: the review is the protection. Never upload a reel,
+a screen or a transcript yourself; sharing is the person's choice.
 
 **Files:** `parse` (transcript → session) → `storyboard` (the edit) → `render` (a frame at time t),
-shown by `page` + `serve`, exported by `export`. Reuse them; don't rewrite them. After changing code,
-run `node --test test/security.mjs`.
+shown by `page` + `serve`, checked by `review`, exported by `export`. Reuse them; don't rewrite
+them. After changing code, run `node --test test/security.mjs`. After a Claude Code update, `R check`.

@@ -55,7 +55,7 @@ export function fileForKey(key: string, root = PROJECTS_ROOT): string | null {
 
 // Reading every transcript takes seconds, so summaries (already redacted) are kept on disk and
 // reused while a file is unchanged. Bump VERSION when what a summary holds, or redaction, changes.
-const VERSION = 2
+const VERSION = 3
 const cacheFile = () => join(process.env.SESSION_REELS_CACHE || join(homedir(), '.cache', 'session-reels'), 'sessions.json')
 type Entry = { stamp: string; summary: Listed }
 let cache: Map<string, Entry> | null = null
@@ -127,7 +127,7 @@ export function listSessions(root = PROJECTS_ROOT): Listed[] {
   // Resuming a session copies its beginning into a new file: keep the one that got furthest
   const best = new Map<string, Listed>()
   for (const { summary: s } of seen.values()) {
-    const same = s.start ? `${s.project} ${s.start} ${s.firstPrompt.slice(0, 200)}` : s.key
+    const same = s.start ? `${s.project} ${s.start} ${s.opening}` : s.key
     const other = best.get(same)
     if (!other || s.end > other.end) best.set(same, s)
   }

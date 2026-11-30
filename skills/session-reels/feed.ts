@@ -32,17 +32,17 @@ export type FeedMeta = {
   tag: string // the chip: the project
   name: string // first line, medium weight: what was built
   time: string // beside the name: when
-  caption: string // the first prompt, unless it only repeats the name
+  caption: string // the ask, when the notes quote it
   sound: { model: string; facts: string[] } // the "sound" line: which model, and how much work
 }
 
-export function feedMeta(s: SessionSummary, now = Date.now()): FeedMeta {
-  const stem = s.title.replace(/…$/, '')
+// The words around a reel follow the same rule as the words in it: only what the notes chose
+export function feedMeta(s: SessionSummary, notes: { title?: string; ask?: string } = {}, now = Date.now()): FeedMeta {
   return {
     tag: s.project,
-    name: s.title,
+    name: notes.title || s.title || s.project,
     time: ago(s.start, now),
-    caption: s.firstPrompt && !s.firstPrompt.toLowerCase().startsWith(stem.toLowerCase()) ? s.firstPrompt.charAt(0).toUpperCase() + s.firstPrompt.slice(1) : '',
+    caption: notes.ask ?? '',
     sound: { model: s.model ? modelName(s.model) : '', facts: [plural(s.prompts, 'prompt'), plural(s.toolCalls, 'tool call')] },
   }
 }

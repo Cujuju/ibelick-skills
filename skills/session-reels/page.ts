@@ -6,7 +6,7 @@ import { parseSession, summarize, type Session, type SessionSummary } from './pa
 import { drawFrame, SANS } from './render.ts'
 import { fmtDuration, storyboard, type Notes, type Reel } from './storyboard.ts'
 
-type Item = SessionSummary & { key: string; local?: Given }
+type Item = SessionSummary & { key: string; notes?: { title?: string; ask?: string }; local?: Given }
 type Given = { session: Session; notes?: Notes; urls: string[] } // urls: the session's screens, by ref
 // Something a reel can draw. `at` is told the scene's clock and whether it is running, for pictures
 // that move; it may call `redraw` when a frame it asked for arrives.
@@ -82,10 +82,9 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
     if (p) return p
     p = (async () => {
       const key = encodeURIComponent(item.key)
-      const got: { session: Session; notes?: Notes } = item.local
-        ? { session: item.local.session, notes: item.local.notes }
-        : await fetch(`${opts.api}/session?key=${key}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`could not read it (${r.status})`))))
-      const reel = storyboard(got.session, { notes: got.notes })
+      const reel: Reel = item.local
+        ? storyboard(item.local.session, { notes: item.local.notes })
+        : await fetch(`${opts.api}/reel?key=${key}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`could not read it (${r.status})`))))
       const images: Loaded['images'] = new Map()
       await Promise.all([
         document.fonts.load(`400 46px ${SANS}`).catch(() => {}),
@@ -109,7 +108,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
 
   // ---- one reel: the card and its rail
   function reelView(item: Item, slot: HTMLElement) {
-    const meta = feedMeta(item)
+    const meta = feedMeta(item, item.notes)
     let data: Loaded | null = null
     let isActive = false
     let paused = frozen !== null
@@ -122,7 +121,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
     canvas.width = 1080
     canvas.height = 1920
     canvas.setAttribute('role', 'img')
-    canvas.setAttribute('aria-label', `Reel: ${item.title}`)
+    canvas.setAttribute('aria-label', `Reel: ${meta.name}`)
     canvas.addEventListener('click', () => toggle())
     const ctx = canvas.getContext('2d')!
     const status = el('div', 'sr-loading', el('span', 'sr-spinner'))
@@ -164,7 +163,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
     }
     const ring = el('span', 'sr-circle', icon('send', 30))
     const label = el('b', '', 'MP4')
-    const send = button('sr-stat sr-export', 'Export MP4', () => void exportMp4(), ring, label)
+    const send = button('sr-stat sr-export', 'Export MP4', () => void review(), ring, label)
     send.title = item.local ? 'Export needs a session from this machine' : 'Export MP4'
     send.disabled = true
 
@@ -225,12 +224,53 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
       paused = !paused
       run()
     }
-    async function exportMp4() {
-      send.disabled = true
+    // Nothing is exported unseen: every word and every screen first, then a yes
+    async function review() {
       paused = true
       run()
+      const key = encodeURIComponent(item.key)
+      let found: { words: string[]; images: number[]; code: string }
       try {
-        const res = await fetch(`${opts.api}/export?key=${encodeURIComponent(item.key)}`, { method: 'POST', headers: { 'x-session-reels': '1' } })
+        const res = await fetch(`${opts.api}/review?key=${key}`)
+        if (!res.ok) throw new Error(await res.text())
+        found = await res.json()
+      } catch (e) {
+        return alert(`Couldn't prepare the review: ${(e as Error).message}`)
+      }
+      const list = el('ul', '', ...found.words.map((w) => el('li', '', w)))
+      const screens = el(
+        'div',
+        'sr-review-screens',
+        ...found.images.map((ref) => {
+          const a = el('a')
+          a.href = `${opts.api}/image?key=${key}&ref=${ref}`
+          a.target = '_blank'
+          a.rel = 'noopener'
+          const img = el('img')
+          img.src = a.href
+          img.alt = `Screen ${ref}`
+          a.append(img)
+          return a
+        }),
+      )
+      const box = el('dialog', 'sr-review')
+      const close = () => (box.close(), box.remove())
+      box.setAttribute('aria-label', 'Review before exporting')
+      box.append(
+        el('p', 'sr-review-title', 'Everything in this video'),
+        el('p', 'sr-review-hint', 'Check it for names, keys and anything private. Screens are shown as captured: open each one.'),
+        el('div', 'sr-review-body', list, screens),
+        el('div', 'sr-review-actions', button('', 'Cancel', close, 'Cancel'), button('on', 'Export', () => (close(), void exportMp4(found.code)), 'Looks fine, export')),
+      )
+      box.addEventListener('cancel', () => box.remove())
+      root.append(box)
+      box.showModal()
+      box.querySelector<HTMLButtonElement>('.sr-review-actions button')?.focus()
+    }
+    async function exportMp4(code: string) {
+      send.disabled = true
+      try {
+        const res = await fetch(`${opts.api}/export?key=${encodeURIComponent(item.key)}&reviewed=${code}`, { method: 'POST', headers: { 'x-session-reels': '1' } })
         if (!res.ok || !res.body) throw new Error(await res.text())
         // Progress arrives a line at a time, then the file's id
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -385,7 +425,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
   addEventListener(
     'keydown',
     (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (e.metaKey || e.ctrlKey || e.altKey || root.querySelector('dialog[open]')) return
       if (['ArrowDown', 'j', 'ArrowUp', 'k'].includes(e.key)) go(e.key === 'ArrowDown' || e.key === 'j' ? 1 : -1)
       else if (e.key === ' ' && !(e.target instanceof HTMLButtonElement)) views.get(active)?.toggle()
       else if (e.key === 'r') views.get(active)?.replay()
@@ -418,7 +458,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
   )
 
   const list: Promise<Item[]> = opts.sessions
-    ? Promise.resolve(opts.sessions.map((g) => ({ ...summarize(g.session), title: g.notes?.title || g.session.title, key: `local/${g.session.id}`, local: g })))
+    ? Promise.resolve(opts.sessions.map((g) => ({ ...summarize(g.session), notes: g.notes, key: `local/${g.session.id}`, local: g })))
     : fetch(`${opts.api}/list`, on).then((r) => (r.ok && r.headers.get('content-type')?.includes('json') ? r.json() : Promise.reject(new Error())))
   list
     .then((list) => {

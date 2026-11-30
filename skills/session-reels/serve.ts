@@ -1,5 +1,5 @@
-// Node only: the feed's small local server. createApi() answers /list, /session, /image, /export
-// and /file from the transcripts on this machine; startFeed() adds the page.
+// Node only: the feed's small local server. createApi() answers /list, /reel, /image, /review,
+// /export and /file from the transcripts on this machine; startFeed() adds the page.
 //
 // What it serves is private, so startFeed() listens on 127.0.0.1 only and asks for a key made for
 // this run: the link carries it once, then a cookie does. Other sites, other machines and other
@@ -16,6 +16,7 @@ import { findFont, moduleSource, renderMp4 } from './export.ts'
 import { readNotes } from './notes.ts'
 import type { Session } from './parse.ts'
 import { fileForKey, listSessions, loadSession } from './sessions.ts'
+import { reviewOf } from './review.ts'
 import { storyboard } from './storyboard.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -70,7 +71,14 @@ export function createApi() {
         res.setHeader('content-type', 'application/json')
         res.end(JSON.stringify(v))
       }
-      if (u.pathname === '/list') return json(listSessions().map((s) => ({ ...s, title: readNotes(s.id)?.title || s.title })))
+      if (u.pathname === '/list') {
+        // Enough to show the feed, and none of what was said in a session
+        const listed = listSessions().map((s) => {
+          const n = readNotes(s.id)
+          return { ...s, notes: n && { title: n.title, ask: n.ask } }
+        })
+        return json(listed)
+      }
       if (u.pathname === '/file') {
         const id = u.searchParams.get('id') ?? ''
         const f = files.get(id)
@@ -83,15 +91,20 @@ export function createApi() {
       const session = get(u.searchParams.get('key') ?? '')
       if (!session) return fail(404, 'no such session')
       const notes = readNotes(session.id)
-      if (u.pathname === '/session') return json({ session: { ...session, images: [] }, notes })
+      const reel = storyboard(session, { notes })
+      if (u.pathname === '/reel') return json(reel)
+      const review = reviewOf(reel, session.images)
+      if (u.pathname === '/review') return json(review)
       if (u.pathname === '/image') {
-        const img = session.images[Number(u.searchParams.get('ref'))]
+        const ref = Number(u.searchParams.get('ref'))
+        const img = reel.images.includes(ref) ? session.images[ref] : undefined // only what the reel shows
         if (!img) return fail(404, 'no such image')
         res.setHeader('content-type', img.mediaType) // one of four picture types, checked by the parser
         res.setHeader('cache-control', 'private, max-age=600')
         return void res.end(Buffer.from(img.data, 'base64'))
       }
       if (!exportCall) return fail(404, 'not found')
+      if (u.searchParams.get('reviewed') !== review.code) return fail(409, 'this reel changed since it was reviewed: review it again')
       if (exporting) return fail(409, 'another export is running')
       exporting = true
       const gone = new AbortController()
@@ -100,7 +113,7 @@ export function createApi() {
       const name = `reel-${safeName(session.project)}-${session.id.slice(0, 8)}.mp4`
       try {
         res.setHeader('content-type', 'text/plain; charset=utf-8')
-        await renderMp4(storyboard(session, { notes }), session.images, join(dir, name), (done, total) => done % 15 === 0 && res.write(`${done / total}\n`), gone.signal)
+        await renderMp4(reel, session.images, join(dir, name), (done, total) => done % 15 === 0 && res.write(`${done / total}\n`), gone.signal)
         while (files.size >= 3) forget(files.keys().next().value!)
         const id = randomUUID()
         files.set(id, { dir, name })
