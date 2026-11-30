@@ -28,6 +28,7 @@ export type Session = {
   activeMs: number // time the agent was actually working (sum of turns)
   prompts: number
   toolCalls: number
+  ranReels: boolean // it ran this skill
   added: number
   removed: number
   files: { file: string; added: number; removed: number; edits: number }[]
@@ -178,6 +179,7 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
   let model = ''
   let activeMs = 0
   let toolCalls = 0
+  let ranReels = false
   let imageCount = 0
   // Fallback when the transcript has no turn durations: time between events, idle gaps capped
   let gapMs = 0
@@ -247,6 +249,7 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
         if (b.type === 'text' && str(b.text).trim()) beats.push({ kind: 'say', t, text: r(str(b.text).trim()) })
         if (b.type === 'tool_use') {
           toolCalls++
+          if (/session-reels\/reel\.ts\b/.test(str((b.input as { command?: unknown } | null)?.command).slice(0, MAX_TEXT))) ranReels = true
           pending.set(str(b.id), { name: str(b.name), input: (b.input && typeof b.input === 'object' ? b.input : {}) as Record<string, unknown>, t })
         }
       }
@@ -345,6 +348,7 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
     activeMs: activeMs || gapMs,
     prompts: beats.filter((b) => b.kind === 'prompt').length,
     toolCalls,
+    ranReels,
     added: fileList.reduce((s, f) => s + f.added, 0),
     removed: fileList.reduce((s, f) => s + f.removed, 0),
     files: fileList,

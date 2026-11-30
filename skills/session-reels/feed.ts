@@ -46,3 +46,7 @@ export function feedMeta(s: SessionSummary, notes: { title?: string; ask?: strin
     sound: { model: s.model ? modelName(s.model) : '', facts: [plural(s.prompts, 'prompt'), plural(s.toolCalls, 'tool call')] },
   }
 }
+
+// Sessions that built something: edits, or screens to show. Making reels isn't building, so a
+// session that only ran this skill is left out; one that also changed files stays.
+export const worthShowing = (s: SessionSummary): boolean => s.edits > 0 || (s.images > 2 && !s.ranReels)

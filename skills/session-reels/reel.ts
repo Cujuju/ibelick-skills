@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSy
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { worthShowing } from './feed.ts'
 import { parseNotes, readNotes, saveNotes } from './notes.ts'
 import { projectName } from './parse.ts'
 import { redact } from './redact.ts'
@@ -111,7 +112,7 @@ const describe = (r: ReturnType<typeof cut>) =>
   `"${r.reel.title}" (${r.session.project}): ${r.reel.duration.toFixed(1)}s, ${r.reel.scenes.map((s) => s.kind).join(' → ')}`
 
 if (!cmd || cmd === 'list') {
-  const all = listSessions().filter((s) => s.edits > 0 || s.images > 2)
+  const all = listSessions().filter(worthShowing)
   const project = has('all') ? '' : flag('project', all.some((s) => s.project === here) ? here : '')
   const rows = all.filter((s) => !project || s.project === project).slice(0, number('limit', 20, 1, 1000))
   for (const s of rows)
@@ -205,7 +206,7 @@ if (!cmd || cmd === 'list') {
     const problems: string[] = []
     if (s.toolCalls > 0 && s.prompts === 0) problems.push('tool calls but no prompts: transcript format changed?')
     const file = fileForKey(s.key)
-    if (file && (s.edits > 0 || s.images > 2)) {
+    if (file && worthShowing(s)) {
       const reel = storyboard(loadSession(file, false))
       let t = 0
       for (const sc of reel.scenes) {

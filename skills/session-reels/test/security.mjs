@@ -21,8 +21,9 @@ mkdirSync(join(BOX, 'root', '-demo'), { recursive: true })
 after(() => rmSync(BOX, { recursive: true, force: true }))
 
 const { redact, isSensitiveFile, MAX_TEXT } = await import('../redact.ts')
-const { parseSession, cleanPrompt, projectName, testCounts, commitMessage, imageSize } = await import('../parse.ts')
+const { parseSession, cleanPrompt, projectName, testCounts, commitMessage, imageSize, summarize } = await import('../parse.ts')
 const { storyboard, wordsOf } = await import('../storyboard.ts')
+const { worthShowing } = await import('../feed.ts')
 const { reviewOf } = await import('../review.ts')
 const { parseNotes, readNotes, saveNotes } = await import('../notes.ts')
 const { fileForKey, listSessions } = await import('../sessions.ts')
@@ -239,6 +240,18 @@ test('notes are bounded, redacted, and only known fields', () => {
   assert.deepEqual(Object.keys(n.outcomes[0]).sort(), ['chapter', 'text'])
   assert.ok(!JSON.stringify(n).includes('alexandra@') && !JSON.stringify(n).includes('someoneelse') && !JSON.stringify(n).includes(ESC) && n.outcomes[0].text.length <= 120)
   for (const bad of ['{}', '[]', 'null', '{"outcomes":[null]}', '{"outcomes":[{"chapter":"0","text":"x"}]}', '{"outcomes":[{"chapter":-1,"text":"x"}]}', `"${'x'.repeat(70_000)}"`]) assert.throws(() => parseNotes(bad), undefined, bad.slice(0, 30))
+})
+
+test('a session that only made reels is not something built', () => {
+  const ran = agent([{ type: 'tool_use', id: 'r', name: 'Bash', input: { command: 'node ~/.claude/skills/session-reels/reel.ts digest abc' } }])
+  const shots = Array.from({ length: 4 }, (_, i) => [agent([{ type: 'tool_use', id: `z${i}`, name: 'Read', input: {} }]), user([{ type: 'tool_result', tool_use_id: `z${i}`, content: [{ type: 'image', source: { media_type: 'image/png', data: png } }] }], { toolUseResult: {} })]).flat()
+  const edit = [agent([{ type: 'tool_use', id: 'e', name: 'Write', input: {} }]), user([{ type: 'tool_result', tool_use_id: 'e', content: 'ok' }], { toolUseResult: { type: 'create', filePath: `${ctx.cwd}/a.ts`, content: 'one\ntwo\n' } })]
+  const shown = (...lines) => worthShowing(summarize(parseSession([user('go'), ...lines])))
+  assert.equal(shown(ran, ...shots), false)
+  assert.equal(shown(ran, ...shots, ...edit), true)
+  assert.equal(shown(ran, ...edit), true)
+  assert.equal(shown(...shots), true)
+  assert.equal(shown(agent([{ type: 'tool_use', id: 'r', name: 'Bash', input: { command: 'cat reel.ts' } }]), ...shots), true)
 })
 
 test('notes stay in their folder, private', () => {

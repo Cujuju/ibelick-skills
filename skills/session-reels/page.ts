@@ -1,7 +1,7 @@
 // The feed: one session per screen, each playing as a reel. Plain DOM, no framework, so the skill
 // can serve it anywhere (serve.ts) and any app can mount it: mountFeed(element, { api }).
 
-import { compact, feedMeta } from './feed.ts'
+import { compact, feedMeta, worthShowing } from './feed.ts'
 import { parseSession, summarize, type Session, type SessionSummary } from './parse.ts'
 import { drawFrame, SANS } from './render.ts'
 import { fmtDuration, storyboard, type Notes, type Reel } from './storyboard.ts'
@@ -462,8 +462,8 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
     : fetch(`${opts.api}/list`, on).then((r) => (r.ok && r.headers.get('content-type')?.includes('json') ? r.json() : Promise.reject(new Error())))
   list
     .then((list) => {
-      // Sessions that built something; ?session=<id prefix> comes first
-      items = list.filter((s) => s.edits > 0 || s.images > 2)
+      // ?session=<id prefix> comes first
+      items = list.filter(worthShowing)
       const want = params.get('session')
       const first = want ? items.find((s) => s.id.startsWith(want)) : undefined
       if (first) {

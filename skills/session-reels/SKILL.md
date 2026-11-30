@@ -77,7 +77,8 @@ whole list and the screens, and wait for their yes** before running it again wit
 
 `--no-screens` leaves the screens out, `--seconds 25` shortens it, `--out file.mp4` names it.
 
-**Private:** transcripts are read on this machine and never uploaded. Redaction is a backstop that
+**Private:** this skill uploads nothing: transcripts are read on this machine. The agent writing notes
+does read them and look at screens, so that content goes to the model they use, as in any session. Redaction is a backstop that
 misses things, and **screens are not redacted**: the review is the protection. Never upload a reel,
 a screen or a transcript yourself; sharing is the person's choice.
 
