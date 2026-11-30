@@ -19,10 +19,10 @@ export type Scene = { start: number; dur: number } & (
   | { kind: 'ask'; text: string }
   | { kind: 'outcome'; ask: string; text: string; image: number | null; before: number | null; focus: [number, number, number, number] | null }
   | { kind: 'files'; files: FileStat[]; count: number; added: number; removed: number }
-  | { kind: 'diff'; file: string; added: number; removed: number; lines: string[]; caption: string }
-  | { kind: 'shot'; image: number; caption: string; index: number; count: number }
+  | { kind: 'diff'; file: string; added: number; removed: number; lines: string[] }
+  | { kind: 'shot'; image: number }
   | { kind: 'terminal'; lines: { command: string; label: string; ok: boolean }[] }
-  | { kind: 'tests'; passed: number; failed: number; recovered: boolean; caption: string }
+  | { kind: 'tests'; passed: number; failed: number; recovered: boolean }
   | { kind: 'commit'; message: string }
   | { kind: 'outro'; title: string; outcomes: string[]; stats: { label: string; value: number; unit?: 'ms' | '+' | '−' }[] }
 )
@@ -62,7 +62,6 @@ export type Notes = {
 
 export type ReelOptions = {
   maxSeconds?: number // 40 by default
-  maxShots?: number // screenshots when a session has no outcomes to tell, 6 by default
   screens?: boolean // false: no screenshots at all, for reels shared without a screen-by-screen review
   notes?: Notes
 }
@@ -160,7 +159,6 @@ export type Chapter = {
 }
 
 const isScreen = (b: Beat): b is Shot => b.kind === 'image' && b.from === 'tool' && (b.bytes === 0 || b.bytes >= MIN_IMAGE_BYTES) && !(b.w && b.h && (b.w < 240 || b.h < 160))
-const CHORE = /\b(commit|push|merge|rebase|pull request|pr|deploy)\b|valide|fusionn/i
 
 // Each prompt opens a chapter. Beats before the first prompt belong to the first chapter.
 export function chapters(session: Session, screens = true): Chapter[] {
@@ -191,7 +189,7 @@ export function chapters(session: Session, screens = true): Chapter[] {
   for (const c of out) {
     c.outcome = outcomeOf(c.reply)
     c.changes.sort((a, b) => b.added - a.added)
-    c.chore = (c.edits === 0 && c.shots.length === 0) || (CHORE.test(c.ask) && c.edits <= 2 && c.shots.length === 0)
+    c.chore = c.shots.length === 0 && (c.edits === 0 || (c.commits.length > 0 && c.edits <= 2))
   }
   return out
 }
@@ -285,7 +283,7 @@ export function storyboard(session: Session, opts: ReelOptions = {}): Reel {
     const c = chapterAt(t)
     return c > from && c <= picks[i].chapter.index
   }
-  const diffOf = (e: Edit): Draft => ({ kind: 'diff', dur: DUR.diff, file: e.file, added: e.added, removed: e.removed, lines: diffWindow(e.hunk), caption: '' })
+  const diffOf = (e: Edit): Draft => ({ kind: 'diff', dur: DUR.diff, file: e.file, added: e.added, removed: e.removed, lines: diffWindow(e.hunk) })
   const proof = new Map<Pick, Draft[]>()
   const addProof = (p: Pick, d: Draft) => proof.set(p, [...(proof.get(p) ?? []), d])
   if (opts.notes) {
@@ -308,7 +306,6 @@ export function storyboard(session: Session, opts: ReelOptions = {}): Reel {
     passed: g.passed,
     failed: Math.max(0, ...tests.filter((x) => !x.ok && x.t < g.t).map((x) => x.failed)),
     recovered,
-    caption: '',
   })
   if (green && recovered) {
     const i = picks.findLastIndex((_, j) => covers(j, green.t))
@@ -354,8 +351,8 @@ export function storyboard(session: Session, opts: ReelOptions = {}): Reel {
     }
     const commits = beats.filter((b): b is Extract<Beat, { kind: 'commit' }> => b.kind === 'commit')
     if (commits.length) add(commits.at(-1)!.t, { kind: 'commit', dur: DUR.commit, message: clip(commits.at(-1)!.message, 90) })
-    const extra = chs.flatMap((c) => c.shots.slice(-2)).filter((s) => s !== hero).slice(-(opts.maxShots ?? 6))
-    extra.forEach((s, i) => add(s.t, { kind: 'shot', dur: DUR.shot, image: s.ref, caption: '', index: i + 1, count: extra.length }))
+    const extra = chs.flatMap((c) => c.shots.slice(-2)).filter((s) => s !== hero).slice(-6)
+    for (const s of extra) add(s.t, { kind: 'shot', dur: DUR.shot, image: s.ref })
   }
   middle.sort((a, b) => a.t - b.t)
 

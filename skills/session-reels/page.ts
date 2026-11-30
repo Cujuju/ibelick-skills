@@ -7,11 +7,15 @@ import { drawFrame, SANS } from './render.ts'
 import { fmtDuration, storyboard, type Notes, type Reel } from './storyboard.ts'
 
 type Item = SessionSummary & { key: string; local?: Given }
-type Given = { session: Session; notes?: Notes; urls: string[]; loops?: number[] } // urls: the session's screens by ref, pictures or .mp4 clips; loops: clips that repeat
-type Loaded = { reel: Reel; images: Map<number, HTMLImageElement | HTMLVideoElement> }
+type Given = { session: Session; notes?: Notes; urls: string[] } // urls: the session's screens, by ref
+// Something a reel can draw. `at` is told the scene's clock and whether it is running, for pictures
+// that move; it may call `redraw` when a frame it asked for arrives.
+export type Picture = { source: CanvasImageSource; at?: (t: number, playing: boolean, redraw: () => void) => void; rest?: () => void }
+type Loaded = { reel: Reel; images: Map<number, Picture> }
 export type FeedOptions = {
   api: string // where serve.ts's api answers, "" or "/__session-reels"
   sessions?: Given[] // show these instead of asking the api
+  picture?: (url: string) => Promise<Picture | null> // how to load a screen, for more than stills
   home?: string // a link back, when the feed is a page of something larger
 }
 
@@ -60,20 +64,9 @@ const loadImage = (src: string) =>
     img.src = src
   })
 
-const loadClip = (src: string, loop: boolean) =>
-  new Promise<HTMLVideoElement | null>((ok) => {
-    const v = document.createElement('video')
-    Object.assign(v, { muted: true, playsInline: true, preload: 'auto', loop })
-    v.oncanplaythrough = () => ok(v)
-    v.onerror = () => ok(null)
-    v.src = src
-    v.load()
-  })
-
 export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
   const params = new URLSearchParams(location.search)
   const frozen = params.has('t') && Number.isFinite(Number(params.get('t'))) ? Number(params.get('t')) : null
-  const exact = params.has('exact') // seek clips to every frame, for filming the feed
   const off = new AbortController()
   const on = { signal: off.signal }
   let items: Item[] = []
@@ -98,7 +91,11 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
         document.fonts.load(`400 46px ${SANS}`).catch(() => {}),
         ...reel.images.map(async (ref) => {
           const src = item.local ? item.local.urls[ref] : `${opts.api}/image?key=${key}&ref=${ref}`
-          const img = /\.mp4($|\?)/.test(src) ? await loadClip(src, !!item.local?.loops?.includes(ref)) : await loadImage(src)
+          const still = async () => {
+            const source = await loadImage(src)
+            return source && { source }
+          }
+          const img = await (opts.picture ? opts.picture(src) : still())
           if (img) images.set(ref, img)
         }),
       ])
@@ -189,31 +186,21 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
       ),
     )
 
-    // A clip keeps to the reel's clock: it plays along, and jumps only when they drift apart
-    function follow(v: HTMLVideoElement, t: number) {
-      const want = v.loop ? t % v.duration : Math.min(t, v.duration - 0.04)
-      const gap = Math.abs(v.currentTime - want)
-      const playing = isActive && !paused && !scrubbing && !exact && (v.loop || t < v.duration - 0.04)
-      if (gap > (playing ? 0.25 : 0.01) && Math.abs(gap - v.duration) > 0.25) v.currentTime = want
-      if (playing && v.paused) void v.play().catch(() => {})
-      if (!playing && !v.paused) v.pause()
-      v.onseeked = () => !playing && draw(time)
-    }
     function draw(at: number) {
       if (!data) return
       const { reel, images } = data
-      const used = new Set<HTMLVideoElement>()
+      const used = new Set<Picture>()
+      const running = isActive && !paused && !scrubbing
       drawFrame(ctx, reel, at, {
         image: (ref, t) => {
-          const img = images.get(ref) ?? null
-          if (img instanceof HTMLVideoElement && !used.has(img)) {
-            used.add(img)
-            follow(img, t)
-          }
-          return img
+          const p = images.get(ref)
+          if (!p) return null
+          if (p.at && !used.has(p)) p.at(t, running, () => !running && !gone && draw(time))
+          used.add(p)
+          return p.source
         },
       })
-      for (const v of images.values()) if (v instanceof HTMLVideoElement && !used.has(v)) v.pause()
+      for (const p of images.values()) if (!used.has(p)) p.rest?.()
       fill.style.transform = `scaleX(${isActive ? time / reel.duration : 0})`
     }
     // The reel in view plays and loops; the others hold still
@@ -243,7 +230,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
       paused = true
       run()
       try {
-        const res = await fetch(`${opts.api}/export?key=${encodeURIComponent(item.key)}`, { method: 'POST' })
+        const res = await fetch(`${opts.api}/export?key=${encodeURIComponent(item.key)}`, { method: 'POST', headers: { 'x-session-reels': '1' } })
         if (!res.ok || !res.body) throw new Error(await res.text())
         // Progress arrives a line at a time, then the file's id
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -263,7 +250,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
         }
         if (!id) throw new Error('the export stopped early')
         const a = el('a')
-        a.href = `${opts.api}/file?id=${id}`
+        a.href = `${opts.api}/file?id=${encodeURIComponent(id)}`
         a.download = ''
         a.click()
       } catch (e) {
@@ -306,7 +293,7 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
       destroy() {
         gone = true
         cancelAnimationFrame(raf)
-        data?.images.forEach((v) => v instanceof HTMLVideoElement && (v.pause(), (v.onseeked = null)))
+        data?.images.forEach((p) => p.rest?.())
         slot.replaceChildren()
       },
     }
@@ -416,9 +403,9 @@ export function mountFeed(root: HTMLElement, opts: FeedOptions): () => void {
       drop.hidden = true
       const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.name.endsWith('.jsonl'))
       const read = await Promise.all(
-        files.map(async (f): Promise<Item> => {
+        files.slice(0, 20).map(async (f): Promise<Item> => {
           const session = parseSession((await f.text()).split('\n'), f.name.replace(/\.jsonl$/, ''), { images: true })
-          const urls = session.images.map((img) => URL.createObjectURL(new Blob([Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0))], { type: img.mediaType })))
+          const urls = session.images.map((img) => !img ? '' : URL.createObjectURL(new Blob([Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0))], { type: img.mediaType })))
           return { ...summarize(session), key: `local/${session.id}-${Date.now()}`, local: { session, urls } }
         }),
       )

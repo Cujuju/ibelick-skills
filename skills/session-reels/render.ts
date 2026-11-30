@@ -248,7 +248,7 @@ function diff(ctx: Ctx, _reel: Reel, s: Of<'diff'>, t: number) {
   const rows = s.lines.length
   const h = Math.min(rows * lh + 120, MEDIA.h)
   const slash = s.file.lastIndexOf('/')
-  note(ctx, s.caption || `Wrote ${s.file.slice(slash + 1)}`, t)
+  note(ctx, `Wrote ${s.file.slice(slash + 1)}`, t)
   ctx.save()
   soften(ctx, settle(t, 0.15))
   photo(ctx, x, top, w, h, () => {
@@ -290,7 +290,6 @@ function diff(ctx: Ctx, _reel: Reel, s: Of<'diff'>, t: number) {
 function shot(ctx: Ctx, _reel: Reel, s: Of<'shot'>, t: number, a: Assets) {
   const img = a.image(s.image, t)
   if (img) picture(ctx, img, t / s.dur)
-  note(ctx, s.caption, t)
 }
 
 // A small mark beside a line: filled when it worked, an open ring when it didn't
