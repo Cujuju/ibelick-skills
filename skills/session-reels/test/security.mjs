@@ -3,9 +3,10 @@
 // made-up and put together at run time, so this file never holds anything shaped like one.
 
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
@@ -381,11 +382,27 @@ test('the feed opens only with its link, only from here', async () => {
   const home = await ask('/', { cookie })
   assert.match(home.headers['content-security-policy'], /default-src 'none'.*frame-ancestors 'none'/)
   assert.equal(home.headers['cache-control'], 'no-store')
+  // Malformed requests, which any page can cause, get an answer and leave the feed running
+  const raw = (text) =>
+    new Promise((ok) => {
+      let out = ''
+      const c = connect(Number(u.port), '127.0.0.1', () => c.write(Buffer.from(text, 'latin1')))
+      c.on('data', (d) => (out += d))
+      c.on('error', () => ok(out))
+      c.on('close', () => ok(out))
+      setTimeout(() => c.destroy(), 150)
+    })
+  const get = (target, extra = '') => `GET ${target} HTTP/1.1\r\nHost: ${u.host}\r\n${extra}\r\n`
+  const wide = String.fromCharCode(0xe9).repeat(48)
+  for (const text of [get('//'), get('///x'), get('http://[::1'), get('/%zz?key=%zz'), get(`/?key=${'%C3%A9'.repeat(48)}`), get('/list', `Cookie: ${cookie.split('=')[0]}=${wide}\r\n`), get('/', 'Cookie: =;;=\r\n'), `OPTIONS * HTTP/1.1\r\nHost: ${u.host}\r\n\r\n`, `CONNECT x:1 HTTP/1.1\r\nHost: ${u.host}\r\n\r\n`, 'GET / HTTP/1.0\r\n\r\n', get('//', `Cookie: ${cookie}\r\n`), get('/image?key=%00&ref=1e999', `Cookie: ${cookie}\r\n`)]) {
+    await raw(text)
+    assert.equal((await ask('/list', { cookie })).code, 200, text.slice(0, 40))
+  }
   // The ticket is the link for one use
   const t = new URL(feed.ticket)
   assert.equal((await ask(t.pathname + t.search)).code, 200)
   assert.equal((await ask(t.pathname + t.search)).code, 403)
-  feed.close()
+  await feed.close()
 })
 
 test('an export that fails leaves an older video alone', { skip: ready }, () => {
@@ -409,3 +426,29 @@ test('Chrome dying ends the export', { skip: process.platform === 'win32' }, () 
   assert.ok(Date.now() - t0 < 20_000)
 })
 
+test('printed commands can be pasted into a shell as they are', () => {
+  const out = `it's $(touch ${join(BOX, 'ran')}) \`x\`;&.mp4`
+  const line = run(['render', 'copy', '--out', out]).stdout.trim().split('\n').pop().trim()
+  assert.match(line, / --reviewed [0-9a-f]{12}$/)
+  const words = spawnSync('sh', ['-c', `set -- ${line}; for w; do printf '%s\\n' "$w"; done`], { encoding: 'utf8', cwd: BOX }).stdout.split('\n')
+  assert.ok(words.includes(out), line)
+  assert.ok(!readdirSync(BOX).includes('ran'))
+})
+
+test('stopping the feed during an export leaves nothing behind', { skip: ready }, async () => {
+  const temp = join(BOX, 'stop')
+  mkdirSync(temp)
+  const p = spawn(process.execPath, [CLI, 'open', '--no-browser'], { cwd: BOX, env: { ...process.env, TMPDIR: temp } })
+  const u = new URL(String(await new Promise((ok) => p.stdout.once('data', ok))).split('\n')[0])
+  const get = (path, o = {}) => fetch(u.origin + path, o)
+  const cookie = (await get(u.pathname + u.search)).headers.get('set-cookie').split(';')[0]
+  const { code } = await (await get('/review?key=-demo/many', { headers: { cookie } })).json()
+  const res = await get(`/export?key=-demo/many&reviewed=${code}`, { method: 'POST', headers: { cookie, 'x-session-reels': '1' } })
+  assert.equal(res.status, 200)
+  await res.body.getReader().read()
+  assert.ok(readdirSync(temp).length > 0)
+  const ended = new Promise((ok) => p.once('exit', ok))
+  p.kill('SIGTERM')
+  assert.equal(await ended, 0)
+  assert.deepEqual(readdirSync(temp).filter((f) => f.startsWith('session-reel')), [])
+})

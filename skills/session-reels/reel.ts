@@ -23,7 +23,10 @@ import { chapters, fmtDuration, storyboard, type Notes } from './storyboard.ts'
 // How to call this script from where the person is, wherever the skill is installed
 const HERE_FILE = fileURLToPath(import.meta.url)
 const REL = relative(process.cwd(), HERE_FILE)
-const SELF = `node ${REL.startsWith('..') ? HERE_FILE.replace(homedir(), '~') : REL}`
+// Printed commands are copied into a shell, so each word is quoted unless it is plain
+const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`)
+const SHORT = HERE_FILE.replace(homedir(), '~')
+const SELF = `node ${!REL.startsWith('..') ? quote(REL) : /^~[\w@%+=:,./-]+$/.test(SHORT) ? SHORT : quote(HERE_FILE)}`
 // Anything unexpected ends with one line, not a stack trace
 process.on('uncaughtException', (e) => {
   console.error(redact(e.message.split('\n')[0], { home: homedir() }))
@@ -122,8 +125,8 @@ if (!cmd || cmd === 'list') {
   const { openBrowser, startFeed } = await import('./serve.ts')
   const feed = await startFeed(here) // a repo with no sessions shows them all
   console.log(`${feed.link}\nOnly this link opens the feed, on this machine, until this command stops.`)
-  if (!has('no-browser') && !openBrowser(feed.ticket)) console.log('Open the link in a browser.')
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => process.exit(0))
+  if (!has('no-browser') && !(await openBrowser(feed.ticket))) console.log('Open the link in a browser.')
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, () => void feed.close().finally(() => process.exit(0)))
 } else if (cmd === 'save') {
   const file = rest.find((a) => a.endsWith('.json'))
   if (!file || rest[0] === file) {
@@ -147,13 +150,13 @@ if (!cmd || cmd === 'list') {
       const dir = saveScreens(r.session, review.images)
       console.log(`\nEvery screen it shows is in ${dir}. Screens are not redacted: look at each one.`)
     }
-    console.log(`\nNothing was exported. Once the person has seen all of it and says yes:\n  ${SELF} ${argv.filter((a, i) => a !== '--reviewed' && argv[i - 1] !== '--reviewed').join(' ')} --reviewed ${review.code}`)
+    console.log(`\nNothing was exported. Once the person has seen all of it and says yes:\n  ${SELF} ${argv.filter((a, i) => a !== '--reviewed' && argv[i - 1] !== '--reviewed').map(quote).join(' ')} --reviewed ${review.code}`)
     process.exit(0)
   }
   const out = flag('out', `reel-${safeName(r.session.project)}-${r.session.id.slice(0, 8)}.mp4`)
   const { renderMp4 } = await import('./export.ts')
   const stop = new AbortController()
-  process.once('SIGINT', () => stop.abort())
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, () => stop.abort())
   const t0 = Date.now()
   await renderMp4(
     r.reel,

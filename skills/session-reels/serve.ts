@@ -5,8 +5,8 @@
 // this run: the link carries it once, then a cookie does. Other sites, other machines and other
 // accounts on this one are refused.
 
-import { spawnSync } from 'node:child_process'
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -46,10 +46,9 @@ export function createApi() {
     files.delete(id)
     if (f) rmSync(f.dir, { recursive: true, force: true })
   }
-  process.once('exit', () => [...files.keys()].forEach(forget))
-  let exporting = false
+  let running: { abort: () => void; done: Promise<void> } | null = null
 
-  return async (req: IncomingMessage, res: ServerResponse) => {
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const fail = (code: number, text: string) => {
       res.statusCode = code
       res.setHeader('content-type', 'text/plain; charset=utf-8')
@@ -105,9 +104,10 @@ export function createApi() {
       }
       if (!exportCall) return fail(404, 'not found')
       if (u.searchParams.get('reviewed') !== review.code) return fail(409, 'this reel changed since it was reviewed: review it again')
-      if (exporting) return fail(409, 'another export is running')
-      exporting = true
+      if (running) return fail(409, 'another export is running')
       const gone = new AbortController()
+      let finished: () => void = () => {}
+      running = { abort: () => gone.abort(), done: new Promise((ok) => (finished = ok)) }
       res.once('close', () => gone.abort())
       const dir = mkdtempSync(join(tmpdir(), 'session-reel-out-'))
       const name = `reel-${safeName(session.project)}-${session.id.slice(0, 8)}.mp4`
@@ -122,13 +122,21 @@ export function createApi() {
         rmSync(dir, { recursive: true, force: true })
         res.end(`error ${(e as Error).message.split('\n')[0]}\n`)
       } finally {
-        exporting = false
+        running = null
+        finished()
       }
     } catch {
       if (!res.headersSent) fail(500, 'that did not work')
       else res.end()
     }
   }
+  // Ends an export under way and removes every video still waiting
+  const stop = async () => {
+    running?.abort()
+    await running?.done
+    for (const id of [...files.keys()]) forget(id)
+  }
+  return Object.assign(handle, { stop })
 }
 
 const page = (nonce: string) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -139,9 +147,11 @@ const page = (nonce: string) => `<!doctype html><html lang="en"><meta charset="u
 const policy = (nonce: string) =>
   `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
 
-const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+// By digest, so whatever was sent compares in the same time and never throws
+const digest = (s: string) => createHash('sha256').update(s).digest()
+const same = (a: string, b: string) => timingSafeEqual(digest(a), digest(b))
 
-export type Feed = { link: string; ticket: string; close: () => void }
+export type Feed = { link: string; ticket: string; close: () => Promise<void> }
 
 // `link` opens the feed for as long as it runs. `ticket` is the same link good for one use, for
 // handing to the browser on a command line, where other accounts could see it.
@@ -152,7 +162,7 @@ export async function startFeed(project = '', port = 4747): Promise<Feed> {
   const session = randomBytes(24).toString('hex')
   const tickets = new Set<string>()
   let at = 0
-  const server = createServer((req, res) => {
+  const answer = (req: IncomingMessage, res: ServerResponse) => {
     const deny = (code: number, text = '') => {
       res.statusCode = code
       res.setHeader('content-type', 'text/plain; charset=utf-8')
@@ -191,6 +201,15 @@ export async function startFeed(project = '', port = 4747): Promise<Feed> {
     const mod = url.pathname.match(/^\/(page|feed|render|storyboard|parse|redact)\.ts$/)
     if (mod) return send('text/javascript', moduleSource(mod[1]))
     void api(req, res)
+  }
+  const server = createServer((req, res) => {
+    // Any page can send a request here, if not read the answer: a malformed one must not end the feed
+    try {
+      answer(req, res)
+    } catch {
+      if (!res.headersSent) res.statusCode = 400
+      res.end()
+    }
   })
   const listen = (p: number) =>
     new Promise<number>((ok, no) => {
@@ -202,10 +221,23 @@ export async function startFeed(project = '', port = 4747): Promise<Feed> {
   const once = randomBytes(24).toString('hex')
   tickets.add(once)
   const base = `http://127.0.0.1:${at}/?key=`
-  return { link: base + key, ticket: base + once, close: () => (server.close(), server.closeAllConnections()) }
+  return {
+    link: base + key,
+    ticket: base + once,
+    close: async () => {
+      await api.stop()
+      server.close()
+      server.closeAllConnections()
+    },
+  }
 }
 
-// The browser, if there is one to open. Returns whether something was started.
-export function openBrowser(url: string): boolean {
-  return !spawnSync(process.platform === 'darwin' ? '/usr/bin/open' : 'xdg-open', [url], { stdio: 'ignore', timeout: 5000 }).error
+// The browser, if there is one to open. Never waited for: it can stay open as long as the feed.
+export function openBrowser(url: string): Promise<boolean> {
+  return new Promise((ok) => {
+    const p = spawn(process.platform === 'darwin' ? '/usr/bin/open' : 'xdg-open', [url], { stdio: 'ignore', detached: true })
+    p.once('error', () => ok(false))
+    p.once('spawn', () => ok(true))
+    p.unref()
+  })
 }
