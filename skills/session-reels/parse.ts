@@ -1,0 +1,348 @@
+// Reads a Claude Code session transcript (one JSON object per line, as written to
+// ~/.claude/projects/<project>/<session>.jsonl) into a Session: what was asked, what was
+// changed, what was run, what was seen. Pure and isomorphic: the dev server and the browser
+// (a dropped .jsonl) both use it. Every string that leaves here has gone through redact().
+
+import { redact, type RedactContext } from './redact.ts'
+
+export type Beat =
+  | { kind: 'prompt'; t: number; text: string }
+  | { kind: 'say'; t: number; text: string }
+  | { kind: 'edit'; t: number; file: string; added: number; removed: number; hunk: string[]; created: boolean }
+  | { kind: 'command'; t: number; command: string; description: string; ok: boolean; tail: string[] }
+  | { kind: 'test'; t: number; command: string; ok: boolean; passed: number; failed: number }
+  | { kind: 'commit'; t: number; message: string }
+  | { kind: 'image'; t: number; ref: number; from: 'tool' | 'user'; bytes: number; w: number; h: number }
+  | { kind: 'web'; t: number; query: string }
+
+export type SessionImage = { mediaType: string; data: string }
+
+export type Session = {
+  id: string
+  project: string
+  title: string
+  start: string // ISO
+  end: string // ISO
+  wallMs: number // first to last message
+  activeMs: number // time the agent was actually working (sum of turns)
+  prompts: number
+  toolCalls: number
+  added: number
+  removed: number
+  files: { file: string; added: number; removed: number; edits: number }[]
+  model: string
+  beats: Beat[]
+  images: SessionImage[] // empty unless parsed with { images: true }
+}
+
+type Pending = { name: string; input: Record<string, unknown>; t: number }
+type Block = { type: string; [k: string]: unknown }
+
+// Lines that never carry anything a reel shows, recognised without JSON.parse. They are
+// also the heaviest lines in a transcript (full API request bodies).
+const SKIP_PREFIX = ['{"type":"api-request', '{"type":"file-history', '{"type":"mode"', '{"type":"permission-mode"', '{"type":"session-owner"', '{"type":"atis-latch"', '{"type":"last-prompt"', '{"type":"queue-operation"', '{"type":"tools-used"']
+
+const TEST_RE = /\b(vitest|jest|pytest|playwright test|mocha|(npm|pnpm|yarn|bun)( run)? test|cargo test|go test|swift test|xcodebuild test|rspec)\b/
+// Harness messages that are not something a person typed. A <system-reminder> is not here: it
+// is stripped by cleanPrompt, and what follows it can be the real prompt.
+const NOT_A_PROMPT = /^(<command-|<local-command|<task-notification|<bash-|\[Request interrupted|Base directory for this skill|Caveat:)/
+
+// Pixel size from the first bytes of a base64 PNG or JPEG, without decoding the image
+export function imageSize(b64: string): [number, number] {
+  if (!b64) return [0, 0]
+  const bin = atob(b64.slice(0, 87_384).replace(/[^A-Za-z0-9+/]/g, '').slice(0, 65_536))
+  const u8 = (i: number) => bin.charCodeAt(i)
+  const u16 = (i: number) => (u8(i) << 8) | u8(i + 1)
+  const u32 = (i: number) => ((u16(i) << 16) >>> 0) + u16(i + 2)
+  if (bin.startsWith('\x89PNG')) return [u32(16), u32(20)]
+  if (u8(0) === 0xff && u8(1) === 0xd8) {
+    // Walk the JPEG segments to the frame header (SOF0–SOF15, except DHT/JPG/DAC)
+    for (let i = 2; i + 9 < bin.length; ) {
+      if (u8(i) !== 0xff) return [0, 0]
+      const marker = u8(i + 1)
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return [u16(i + 7), u16(i + 5)]
+      i += 2 + u16(i + 2)
+    }
+  }
+  return [0, 0]
+}
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+const lines = (s: string) => (s ? s.replace(/\n$/, '').split('\n').length : 0)
+
+// What a person typed, without the wrappers the harness adds around it.
+export function cleanPrompt(raw: string): string {
+  return raw
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+    .replace(/<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g, (_, body: string) => `[pasted ${lines(body)} lines]`)
+    .replace(/<[a-z-]+>[\s\S]*?<\/[a-z-]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Counts from the summary line of the common runners: "Tests  12 passed (12)", "3 failed, 9 passed",
+// "== 4 passed in 0.2s ==", "test result: ok. 7 passed; 0 failed".
+export function testCounts(out: string): { passed: number; failed: number } {
+  const last = (re: RegExp) => {
+    let n = -1
+    for (const m of out.matchAll(re)) n = Number(m[1])
+    return n
+  }
+  const passed = last(/(\d+) (?:tests? )?pass(?:ed|ing)?\b/gi)
+  const failed = last(/(\d+) (?:tests? )?fail(?:ed|ing|ures?)?\b/gi)
+  return { passed: Math.max(0, passed), failed: Math.max(0, failed) }
+}
+
+// First line of the message in `git commit -m "..."` or a heredoc commit.
+export function commitMessage(cmd: string): string | null {
+  if (!/\bgit commit\b/.test(cmd)) return null
+  const heredoc = cmd.match(/<<\s*'?(\w+)'?\n([\s\S]*?)\n\1/)
+  if (heredoc) return heredoc[2].trim().split('\n')[0]
+  const m = cmd.match(/-m\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/)
+  return m ? (m[1] ?? m[2]).split('\n')[0].replace(/\$\(cat <<.*$/, '').trim() || null : null
+}
+
+type Patch = { lines?: string[] }[]
+function patchStats(patch: unknown) {
+  let added = 0
+  let removed = 0
+  const hunk: string[] = []
+  for (const h of Array.isArray(patch) ? (patch as Patch) : [])
+    for (const l of h.lines ?? []) {
+      if (l.startsWith('+')) added++
+      else if (l.startsWith('-')) removed++
+      // Keep the changed region and a little context: the part of a diff worth reading
+      if (hunk.length < 40) hunk.push(l)
+    }
+  return { added, removed, hunk }
+}
+
+export type ParseOptions = { images?: boolean; home?: string }
+
+export function parseSession(source: Iterable<string>, id = '', opts: ParseOptions = {}): Session {
+  const ctx: RedactContext = { home: opts.home ?? '', cwd: '' }
+  const r = (s: string) => redact(s, ctx)
+  const rel = (p: string) => {
+    let f = p
+    if (ctx.cwd && f.startsWith(ctx.cwd + '/')) f = f.slice(ctx.cwd.length + 1)
+    return r(f)
+  }
+
+  const beats: Beat[] = []
+  const images: SessionImage[] = []
+  const pending = new Map<string, Pending>()
+  const files = new Map<string, { file: string; added: number; removed: number; edits: number }>()
+  let t0 = NaN
+  let tEnd = NaN
+  let title = ''
+  let model = ''
+  let activeMs = 0
+  let toolCalls = 0
+  let imageCount = 0
+  let firstPrompt = ''
+  // Fallback when the transcript has no turn durations: time between events, idle gaps capped
+  let gapMs = 0
+  let lastMs = NaN
+
+  const at = (ts: unknown) => {
+    const ms = Date.parse(str(ts))
+    if (!Number.isFinite(ms)) return Number.isFinite(tEnd) ? tEnd - t0 : 0
+    if (!Number.isFinite(t0)) t0 = ms
+    if (Number.isFinite(lastMs) && ms > lastMs) gapMs += Math.min(ms - lastMs, 120_000)
+    lastMs = ms
+    tEnd = Math.max(Number.isFinite(tEnd) ? tEnd : ms, ms)
+    return ms - t0
+  }
+  // Scratch files and the agent's own memory are not part of what was built
+  const offstage = (file: string) => file.startsWith('<tmp>') || file.startsWith('~/.claude/') || file.startsWith('/tmp/')
+  const touch = (file: string, added: number, removed: number) => {
+    const f = files.get(file) ?? { file, added: 0, removed: 0, edits: 0 }
+    f.added += added
+    f.removed += removed
+    f.edits++
+    files.set(file, f)
+  }
+  const image = (t: number, block: Block, from: 'tool' | 'user') => {
+    const src = block.source as { media_type?: string; data?: string } | undefined
+    const bytes = Math.round((str(src?.data).length * 3) / 4)
+    const ref = imageCount++
+    if (opts.images && src?.data) images[ref] = { mediaType: src.media_type ?? 'image/png', data: src.data }
+    const [w, h] = imageSize(str(src?.data))
+    beats.push({ kind: 'image', t, ref, from, bytes, w, h })
+  }
+
+  for (const line of source) {
+    if (!line || SKIP_PREFIX.some((p) => line.startsWith(p))) continue
+    // Attachments (environment snapshots, skill listings) are large and never shown
+    if (line.slice(0, 160).includes('"attachment":')) continue
+    // A summary pass does not need image bytes: blank them before parsing, which keeps the
+    // rest of the line (a prompt sent with a pasted image, a tool result with a screenshot)
+    const text = !opts.images && line.length > 200_000 ? line.replace(/"data":"[A-Za-z0-9+/=]{256,}"/g, '"data":""') : line
+    let o: Record<string, unknown>
+    try {
+      o = JSON.parse(text)
+    } catch {
+      continue
+    }
+    if (o.type === 'ai-title') {
+      title = str(o.aiTitle)
+      continue
+    }
+    if (o.type === 'system' && o.subtype === 'turn_duration') {
+      activeMs += Number(o.durationMs) || 0
+      at(o.timestamp)
+      continue
+    }
+    if (o.type !== 'user' && o.type !== 'assistant') continue
+    if (o.isSidechain) continue
+    if (!ctx.cwd && typeof o.cwd === 'string') ctx.cwd = o.cwd
+    const t = at(o.timestamp)
+    const msg = o.message as { content?: unknown; model?: string } | undefined
+    if (!msg) continue
+    const content: Block[] = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : Array.isArray(msg.content) ? (msg.content as Block[]) : []
+
+    if (o.type === 'assistant') {
+      if (msg.model && !model && msg.model !== '<synthetic>') model = msg.model
+      for (const b of content) {
+        if (b.type === 'text' && str(b.text).trim()) beats.push({ kind: 'say', t, text: r(str(b.text).trim()) })
+        if (b.type === 'tool_use') {
+          toolCalls++
+          pending.set(str(b.id), { name: str(b.name), input: (b.input ?? {}) as Record<string, unknown>, t })
+        }
+      }
+      continue
+    }
+
+    // A user line is either something the person typed (and pasted) or the result of a tool call
+    const result = o.toolUseResult as Record<string, unknown> | undefined
+    for (const b of content) {
+      if (b.type === 'text' && !o.isMeta && !result) {
+        const raw = str(b.text)
+        if (NOT_A_PROMPT.test(raw.trimStart())) continue
+        const text = r(cleanPrompt(raw))
+        if (!text) continue
+        if (!firstPrompt) firstPrompt = text
+        beats.push({ kind: 'prompt', t, text })
+      }
+      if (b.type === 'image') image(t, b, 'user')
+      if (b.type !== 'tool_result') continue
+      if (Array.isArray(b.content)) for (const c of b.content as Block[]) if (c.type === 'image') image(t, c, 'tool')
+      const call = pending.get(str(b.tool_use_id))
+      if (!call) continue
+      pending.delete(str(b.tool_use_id))
+      const failed = b.is_error === true
+      const name = call.name
+      const res = result && typeof result === 'object' ? result : {}
+
+      if ((name === 'Edit' || name === 'MultiEdit' || name === 'Write' || name === 'NotebookEdit') && !failed) {
+        const file = rel(str(res.filePath) || str(call.input.file_path))
+        if (!file || offstage(file)) continue
+        if (res.type === 'create') {
+          const body = str(res.content)
+          const n = lines(body)
+          touch(file, n, 0)
+          beats.push({ kind: 'edit', t, file, added: n, removed: 0, created: true, hunk: body.split('\n').slice(0, 40).map((l) => '+' + r(l)) })
+        } else {
+          const s = patchStats(res.structuredPatch)
+          if (!s.added && !s.removed) continue
+          touch(file, s.added, s.removed)
+          beats.push({ kind: 'edit', t, file, added: s.added, removed: s.removed, created: false, hunk: s.hunk.map(r) })
+        }
+        continue
+      }
+
+      if (name === 'Bash') {
+        const command = str(call.input.command)
+        const out = `${str(res.stdout)}\n${str(res.stderr)}`.trim() || (typeof b.content === 'string' ? b.content : '')
+        // Shell commands that edit files (sed -i, heredocs) report their diff too
+        const bashDiff = res.bashEditDiff as { files?: { filePath: string; hunks: Patch }[] } | undefined
+        for (const f of bashDiff?.files ?? []) {
+          const s = patchStats(f.hunks)
+          if (!s.added && !s.removed) continue
+          const file = rel(f.filePath)
+          if (offstage(file)) continue
+          touch(file, s.added, s.removed)
+          beats.push({ kind: 'edit', t, file, added: s.added, removed: s.removed, created: false, hunk: s.hunk.map(r) })
+        }
+        const message = commitMessage(command)
+        if (message && !failed) {
+          beats.push({ kind: 'commit', t, message: r(message) })
+          continue
+        }
+        if (TEST_RE.test(command)) {
+          const c = testCounts(out)
+          beats.push({ kind: 'test', t, command: r(command.split('\n')[0]), ok: !failed && c.failed === 0, ...c })
+          continue
+        }
+        const tail = out.split('\n').filter((l) => l.trim() && !/^Shell cwd was reset/.test(l)).slice(-4).map((l) => r(l.slice(0, 120)))
+        beats.push({ kind: 'command', t, command: r(command.split('\n')[0].slice(0, 160)), description: r(str(call.input.description)), ok: !failed, tail })
+        continue
+      }
+
+      if (name === 'WebSearch' || name === 'WebFetch') {
+        const query = str(call.input.query) || str(call.input.url)
+        if (query) beats.push({ kind: 'web', t, query: r(query.slice(0, 120)) })
+      }
+    }
+  }
+
+  const start = Number.isFinite(t0) ? new Date(t0).toISOString() : ''
+  const end = Number.isFinite(tEnd) ? new Date(tEnd).toISOString() : start
+  const fileList = [...files.values()].sort((a, b) => b.added + b.removed - (a.added + a.removed))
+  return {
+    id,
+    project: projectName(ctx.cwd),
+    title: r(title) || shortTitle(firstPrompt),
+    start,
+    end,
+    wallMs: Number.isFinite(t0) ? tEnd - t0 : 0,
+    activeMs: activeMs || gapMs,
+    prompts: beats.filter((b) => b.kind === 'prompt').length,
+    toolCalls,
+    added: fileList.reduce((s, f) => s + f.added, 0),
+    removed: fileList.reduce((s, f) => s + f.removed, 0),
+    files: fileList,
+    model,
+    beats,
+    images,
+  }
+}
+
+// A prompt as a title: its first words, cut on a word boundary
+// A prompt used as a title reads like a request ("can you help me build a…"). Drop the lead-in,
+// keep what comes after a short "new tool i want:" style preamble, cut on a word, capitalise.
+export function shortTitle(prompt: string): string {
+  let s = prompt.replace(/\s+/g, ' ').trim()
+  const colon = s.indexOf(':')
+  if (colon > 0 && colon < 48 && s.length - colon > 16) s = s.slice(colon + 1).trim()
+  s = s.replace(/^(?:(?:hey|hi|ok|okay|so|please|pls|can you|could you|would you|help me|i want to|i'd like to|i need to|let's|lets|we need to|now)[\s,]+)+/i, '')
+  s = s.replace(/[\s,]+(?:can you|could you|please|pls|thanks|thx)\b.*$/i, '')
+  if (s.length > 56) {
+    const cut = s.slice(0, 55)
+    s = cut.slice(0, Math.max(cut.lastIndexOf(' '), 30)).replace(/[,;:.\s]+$/, '') + '…'
+  }
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+// "/Users/x/code/my-app" -> "my-app"; worktrees and scratch dirs read as their parent.
+export function projectName(cwd: string): string {
+  if (!cwd) return 'session'
+  if (/scratch/.test(cwd) && /Application Support|claude-\d+/.test(cwd)) return 'scratch'
+  const wt = cwd.match(/\/([^/]+)\/\.claude\/worktrees\//)
+  if (wt) return wt[1]
+  return cwd.split('/').filter(Boolean).pop() ?? 'session'
+}
+
+// A summary small enough to list hundreds of sessions: no beats, no images.
+export type SessionSummary = Omit<Session, 'beats' | 'images' | 'files'> & { files: number; images: number; edits: number; firstPrompt: string }
+
+export function summarize(s: Session): SessionSummary {
+  const { beats, images: _i, files, ...rest } = s
+  return {
+    ...rest,
+    files: files.length,
+    images: beats.filter((b) => b.kind === 'image').length,
+    edits: beats.filter((b) => b.kind === 'edit').length,
+    firstPrompt: (beats.find((b) => b.kind === 'prompt') as { text: string } | undefined)?.text ?? '',
+  }
+}
