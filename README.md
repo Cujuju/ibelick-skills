@@ -21,6 +21,7 @@ From a local checkout, run `npx skills add .` in the repo root.
 - [photographing-software](skills/photographing-software/SKILL.md) — Make photographic images of software on realistic device screens.
 - [device-frames](skills/device-frames/SKILL.md) — Frame screenshots, videos, and live mockups in device hardware.
 - [create-canvas](skills/create-canvas/SKILL.md) — Build a freeform canvas to explore and compare ideas.
+- [extract-taste](skills/extract-taste/SKILL.md) — Turn a site, screenshot or video into a canvas of its taste, rebuilt in real code.
 - [component-canvas](skills/component-canvas/SKILL.md) — Explore live UI components and their variants in a pan-and-zoom canvas.
 - [create-design-md](skills/create-design-md/SKILL.md) — Document an existing product’s design tokens and conventions in `DESIGN.md`.
 - [improve-ui](skills/improve-ui/SKILL.md) — Audit a product surface and write implementation plans for verified UI issues.

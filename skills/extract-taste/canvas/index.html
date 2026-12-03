@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · SOURCE</title>
+<!-- Fonts the items use. Load them here, not inside templates: @font-face in a shadow root is ignored. -->
+<!-- <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500&display=swap"> -->
+<style>
+  /* The canvas around the items, never the items themselves. */
+  :root { --canvas: #efefed; --canvas-ink: #6b6b68; }
+  /* The taste's values, named by role. Pieces use these, so they can be lifted in one go. */
+  :root {
+    --taste-ground: #fafaf9;
+    --taste-ink: #111;
+    --taste-ink-soft: #57534e;
+    --taste-line: #e7e5e4;
+    --taste-sans: system-ui, sans-serif;
+    --taste-ease: cubic-bezier(.2,.8,.2,1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · SOURCE
+Source:   URL, file name or description · captured DATE
+Feels:    one line, in plain words (e.g. "quiet, editorial, nearly no colour, motion you barely notice")
+Rules:    3–6 rules that make it this and not something generic, one line each, with numbers:
+          - Display type: FAMILY 500 at 64/64, tracking -0.03em, sentence case
+          - Ink #111 on #fafaf9, one accent #ff4f00 used only for the primary action
+          - Text column ≈ 40% of the width, set left; sections 120 apart, 3× the gap inside them
+          - Motion: opacity + 8px rise, 600ms cubic-bezier(.2,.8,.2,1), 60ms stagger
+Swaps:    fonts or assets substituted, and why (e.g. "Söhne → Inter Tight: Söhne is licensed")
+Avoid:    what would break it (e.g. "gradients, bold weights, centred body text")
+-->
+
+<!-- ITEM: one per distinctive element. id is stable; data-name is what people copy. -->
+<template id="type-scale" data-name="Type · display over body" data-w="720" data-h="420">
+  <style>
+    :host { display: block; height: 100%; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .wrap { padding: 56px; }
+    h1 { margin: 0 0 20px; font-size: 64px; line-height: 1; letter-spacing: -0.03em; font-weight: 500; }
+    p { margin: 0; max-width: 34ch; font-size: 17px; line-height: 1.55; color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap">
+    <h1>Write the headline the way they would.</h1>
+    <p>Original copy in their voice and length. Never paste their words, logo or images.</p>
+  </div>
+</template>
+
+<template id="primary-button" data-name="Button · primary, hover and press" data-w="420" data-h="200">
+  <style>
+    :host { display: grid; place-items: center; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    button { font: inherit; font-weight: 500; font-size: 15px; line-height: 1; color: #fff; background: #111; border: 0; border-radius: 6px; padding: 14px 20px;
+             transition: transform 160ms var(--taste-ease), background-color 160ms; }
+    button:hover { background: #2a2a2a; }
+    button:active { transform: scale(.97); }
+    button:focus-visible { outline: 2px solid #111; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <button type="button">Start for free</button>
+</template>
+
+<!-- Motion that needs script: return a cleanup. Keep it local to the item's root. -->
+<template id="reveal" data-name="Motion · section reveal" data-w="640" data-h="360">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .row { display: grid; gap: 12px; padding: 48px; }
+    .line { height: 14px; border-radius: 3px; background: var(--taste-line); opacity: 0; transform: translateY(8px);
+            transition: opacity 600ms var(--taste-ease), transform 600ms var(--taste-ease); }
+    .on .line { opacity: 1; transform: none; }
+    @media (prefers-reduced-motion: reduce) { .line { transition: none; } }
+    .line:nth-child(2) { transition-delay: 60ms; width: 80%; }
+    .line:nth-child(3) { transition-delay: 120ms; width: 60%; }
+    .replay:focus-visible { outline: 2px solid #111; outline-offset: 2px; border-radius: 2px; }
+    .replay { position: absolute; right: 12px; bottom: 12px; font: 12px system-ui; background: none; border: 0; color: #78716c; }
+  </style>
+  <div class="row"><div class="line"></div><div class="line"></div><div class="line"></div></div>
+  <button class="replay" type="button">Replay</button>
+</template>
+<script>
+  taste.setup('reveal', (root) => {
+    const row = root.querySelector('.row')
+    const play = () => { row.classList.remove('on'); void row.offsetWidth; row.classList.add('on') }
+    const t = setTimeout(play, 300)
+    root.querySelector('.replay').addEventListener('click', play)
+    return () => clearTimeout(t)
+  })
+</script>
+</body>
+</html>
