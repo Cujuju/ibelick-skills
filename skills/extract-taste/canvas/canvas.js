@@ -114,10 +114,12 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
         it.y = +sy
       } else it.auto = true
     }
+    // A piece new since the layout was saved goes below the others, never on top of one.
     const pack = () => {
       let cx = 0
       let cy = 0
       let rowH = 0
+      for (const it of items) if (!it.auto) cy = Math.max(cy, it.y + (it.h ?? (it.mh || 480)) + GAP_Y)
       for (const it of items) {
         if (!it.auto) continue
         if (cx > 0 && cx + it.w > ROW) {
@@ -153,6 +155,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
         }
       }
     }
+    pack()
     const cam = { x: 40, y: 72, z: 1 }
     const savedCam = saved && saved.cam && finite(saved.cam.x) && finite(saved.cam.y) && finite(saved.cam.z, MAX_Z) && saved.cam.z >= MIN_Z
     if (savedCam) Object.assign(cam, { x: saved.cam.x, y: saved.cam.y, z: saved.cam.z })
@@ -588,9 +591,16 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
 
     // first view
     write()
-    if (!savedCam) {
-      const ready = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()
-      ready.then(() => requestAnimationFrame(() => requestAnimationFrame(() => (measure(), saved || pack(), fit()))))
-    }
+    // once fonts and pieces have rendered: pack from real heights, then fit a first visit
+    const ready = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()
+    ready.then(() =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          measure()
+          pack()
+          if (!savedCam) fit()
+        })
+      )
+    )
   }
 })()
