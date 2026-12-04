@@ -12,7 +12,7 @@
   const MIN_Z = 0.05
   const MAX_Z = 4
   const LIMIT = 1e6
-  const ROW = 2200
+  const ROW = 3200 // widest a packed row gets
   const GAP_X = 96
   const GAP_Y = 128
   const BAR = 30 // label row height in screen px
@@ -41,7 +41,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
 .tc-handle{width:18px;height:18px;display:grid;place-items:center;opacity:.55}
 .tc-handle:hover,.tc-handle:focus-visible{opacity:1}
 .tc-handle svg{display:block}
-.tc-frame{position:relative;display:flex;flex-direction:column;background:#fff;box-shadow:0 0 0 1px var(--canvas-line,rgba(0,0,0,.08));overflow:hidden}
+.tc-frame{position:relative;display:flex;flex-direction:column;background:#fff;box-shadow:0 0 0 1px var(--canvas-line,rgba(0,0,0,.08));overflow:hidden;container-type:inline-size} /* cqw in a piece = a share of its own width, in the canvas and alone */
 .tc-preview{flex:1 0 auto;min-height:0} /* nothing else: outer styles beat :host, items own their display */
 .tc-controls{position:fixed;right:12px;bottom:12px;display:flex;gap:2px;padding:3px;border-radius:8px;background:var(--canvas-panel,rgba(255,255,255,.92));box-shadow:0 0 0 1px var(--canvas-line,rgba(0,0,0,.08));z-index:2}
 .tc-controls button{all:unset;cursor:default;min-width:28px;height:26px;padding:0 6px;box-sizing:border-box;text-align:center;border-radius:5px;font:12px/26px ui-sans-serif,system-ui,sans-serif;color:var(--canvas-ink-strong,#1f1f1e);font-variant-numeric:tabular-nums}
@@ -92,7 +92,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
   }
 
   function start(templates) {
-    const key = `taste-canvas:v1:${location.pathname}`
+    const key = `taste-canvas:v2:${location.pathname}` // v2 keeps only pieces moved by hand
     const ids = new Set()
     const items = []
     for (const tpl of templates) {
@@ -115,23 +115,41 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
       } else it.auto = true
     }
     // A piece new since the layout was saved goes below the others, never on top of one.
+    // The rest pack like a wall, in order: each piece takes the highest free spot, so short and
+    // tall pieces fit together, in a block about as wide as a screen is to its height.
+    const height = (it) => it.h ?? (it.mh || 480)
     const pack = () => {
-      let cx = 0
-      let cy = 0
-      let rowH = 0
-      for (const it of items) if (!it.auto) cy = Math.max(cy, it.y + (it.h ?? (it.mh || 480)) + GAP_Y)
-      for (const it of items) {
-        if (!it.auto) continue
-        if (cx > 0 && cx + it.w > ROW) {
-          cx = 0
-          cy += rowH + GAP_Y
-          rowH = 0
+      const auto = items.filter((it) => it.auto)
+      if (!auto.length) return
+      let top = 0
+      for (const it of items) if (!it.auto) top = Math.max(top, it.y + height(it) + GAP_Y)
+      const area = auto.reduce((sum, it) => sum + (it.w + GAP_X) * (height(it) + GAP_Y), 0)
+      const row = Math.min(ROW, Math.max(Math.sqrt(area * 1.6), ...auto.map((it) => it.w)))
+      let sky = [{ x0: 0, x1: Infinity, y: top }] // the lowest free y across x
+      for (const it of auto) {
+        let best = null
+        for (const seg of sky) {
+          const x = seg.x0
+          if (x > 0 && x + it.w > row) continue
+          const y = Math.max(...sky.filter((s) => s.x1 > x && s.x0 < x + it.w).map((s) => s.y))
+          if (!best || y < best.y || (y === best.y && x < best.x)) best = { x, y }
         }
-        it.x = cx
-        it.y = cy
+        it.x = best.x
+        it.y = best.y
         if (it.el) place(it)
-        cx += it.w + GAP_X
-        rowH = Math.max(rowH, it.h ?? (it.mh || 480))
+        const x0 = best.x
+        const x1 = best.x + it.w + GAP_X
+        const y = best.y + height(it) + GAP_Y
+        const next = []
+        for (const s of sky) {
+          if (s.x1 <= x0 || s.x0 >= x1) next.push(s)
+          else {
+            if (s.x0 < x0) next.push({ x0: s.x0, x1: x0, y: s.y })
+            if (s.x1 > x1) next.push({ x0: x1, x1: s.x1, y: s.y })
+          }
+        }
+        next.push({ x0, x1, y })
+        sky = next.sort((a, b) => a.x0 - b.x0)
       }
     }
     pack()
@@ -142,7 +160,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
       const raw = localStorage.getItem(key)
       if (raw && raw.length < 200_000) {
         const doc = JSON.parse(raw)
-        if (doc && doc.v === 1) saved = doc
+        if (doc && doc.v === 2) saved = doc
       }
     } catch {}
     if (saved && saved.pos && typeof saved.pos === 'object') {
@@ -152,6 +170,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
           it.x = p[0]
           it.y = p[1]
           it.auto = false
+          it.moved = true
         }
       }
     }
@@ -316,9 +335,9 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
       clearTimeout(saveTimer)
       saveTimer = 0
       const pos = {}
-      for (const it of items) pos[it.id] = [Math.round(it.x * 100) / 100, Math.round(it.y * 100) / 100]
+      for (const it of items) if (it.moved) pos[it.id] = [Math.round(it.x * 100) / 100, Math.round(it.y * 100) / 100]
       try {
-        localStorage.setItem(key, JSON.stringify({ v: 1, cam: { x: cam.x, y: cam.y, z: cam.z }, pos }))
+        localStorage.setItem(key, JSON.stringify({ v: 2, cam: { x: cam.x, y: cam.y, z: cam.z }, pos }))
       } catch {}
     }
     function save() {
@@ -372,6 +391,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
         it.handle.removeEventListener('pointercancel', end)
         it.handle.removeEventListener('lostpointercapture', end)
         if (moving && moving.req) cancelAnimationFrame(moving.req)
+        if (moving && (it.x !== moving.ox || it.y !== moving.oy)) Object.assign(it, { moved: true, auto: false })
         place(it)
         moving = null
         save()
@@ -389,6 +409,7 @@ body{background:var(--canvas,#efefed);color:var(--canvas-ink,#6b6b68);font:13px/
       e.stopPropagation()
       it.x = clamp(it.x + d[0] / Math.min(1, cam.z), -LIMIT, LIMIT)
       it.y = clamp(it.y + d[1] / Math.min(1, cam.z), -LIMIT, LIMIT)
+      Object.assign(it, { moved: true, auto: false })
       place(it)
       reveal(it.handle)
       save()

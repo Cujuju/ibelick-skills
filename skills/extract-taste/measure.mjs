@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { extname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 // Any Chromium works: CHROME_PATH, then the usual installs on macOS, Linux and Windows, then
@@ -187,13 +187,16 @@ const DIGEST = `(() => {
     if (cs.transitionDuration.split(',').some((d) => parseFloat(d) > 0)) add(trans, cs.transitionProperty.slice(0, 60) + ' ' + cs.transitionDuration.split(',')[0] + ' ' + cs.transitionTimingFunction.split(/,(?![^(]*\\))/)[0], 1)
     if (cs.animationName !== 'none') add(anim, cs.animationName + ' ' + cs.animationDuration + ' ' + cs.animationTimingFunction + ' ' + cs.animationIterationCount, 1)
   }
-  const faces = new Set(), vars = [], keyframes = []
+  // animation names any element on this page uses, hidden ones included (they may be waiting to rise in)
+  const usedAnims = new Set()
+  for (const el of document.querySelectorAll('*')) for (const n of getComputedStyle(el).animationName.split(',')) if (n.trim() !== 'none') usedAnims.add(n.trim())
+  const faces = new Set(), vars = [], keyframes = [], unusedKeyframes = []
   for (const sheet of document.styleSheets) {
     let rules
     try { rules = sheet.cssRules } catch { continue }
     const walk = (list) => { for (const r of list) {
       if (r.type === 5) faces.add((r.style.getPropertyValue('font-family') + ' ' + (r.style.getPropertyValue('font-weight') || '') + ' ' + (r.style.getPropertyValue('src').match(/url\\(([^)]+)\\)/) || [, ''])[1].replace(/["']/g, '').split('/').pop()).trim())
-      else if (r.type === 7 && keyframes.length < 20) keyframes.push(r.cssText.replace(/\\s+/g, ' ').slice(0, 300))
+      else if (r.type === 7) { if (usedAnims.has(r.name)) { if (keyframes.length < 20) keyframes.push(r.cssText.replace(/\\s+/g, ' ').slice(0, 300)) } else if (unusedKeyframes.length < 30) unusedKeyframes.push(r.name) }
       else if (r.selectorText && /^(:root|html|body)$/.test(r.selectorText.trim())) for (const p of r.style) if (p.startsWith('--') && vars.length < 120) vars.push(p + ': ' + r.style.getPropertyValue(p).trim())
       if (r.cssRules) walk(r.cssRules)
     } }
@@ -208,7 +211,7 @@ const DIGEST = `(() => {
     fontsLoaded: [...new Set(loaded)].slice(0, 30), fontFaces: [...faces].slice(0, 30),
     type: top(type, 18), ink: top(ink, 10), fill: top(fill, 12), lines: top(line, 8), radius: top(radius, 10), shadow: top(shadow, 8),
     gradients: top(grads, 6), filters: top(filters, 6), spacing: top(space, 16), maxWidths: top(widths, 6),
-    transitions: top(trans, 10), animations: top(anim, 8), keyframes, vars,
+    transitions: top(trans, 10), animations: top(anim, 8), keyframes, unusedKeyframes: [...new Set(unusedKeyframes)], vars,
     drawn: Math.min(100, Math.round([...document.querySelectorAll('canvas, video, iframe')].reduce((sum, el) => { const r = el.getBoundingClientRect(); const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)), h = Math.max(0, Math.min(r.bottom + scrollY, innerHeight) - Math.max(r.top + scrollY, 0)); return sum + w * h }, 0) / (innerWidth * innerHeight) * 100)),
     media: { img: document.images.length, svg: document.querySelectorAll('svg').length, video: document.querySelectorAll('video').length, canvas: document.querySelectorAll('canvas').length },
   }
@@ -234,7 +237,8 @@ function digestMarkdown(d) {
     list('Max widths', d.maxWidths),
     list('Transitions', d.transitions),
     list('Animations', d.animations),
-    list('Keyframes', d.keyframes.map((v) => ({ value: v })), (r) => r.value),
+    list('Keyframes used on this page', d.keyframes.map((v) => ({ value: v })), (r) => r.value),
+    d.unusedKeyframes?.length ? `\n## Keyframes in the CSS but on no element of this page\nNot evidence of motion here: build motion only from what is used above or seen in the shots.\n${d.unusedKeyframes.join(', ')}\n` : '',
     list('Root variables', d.vars.map((v) => ({ value: v })), (r) => r.value),
   ].join('\n')
 }
@@ -476,20 +480,32 @@ const CHECK = `(async () => {
   rules.filter((l) => /\\b[xy]\\s*[=:]?\\s*\\d|\\(\\s*≈?\\s*\\d+\\s*,\\s*\\d+\\s*\\)|\\bat\\s+[xy]\\b/i.test(l)).forEach((l) => problems.push('Rule pins a position, which only fits the source: say it as a share or a relation (“text starts at 52% of the width”): ' + short(l)))
   const vars = [...document.querySelectorAll('head style')].map((s) => s.textContent).join('\\n').match(/--(?!canvas)[\\w-]+\\s*:/g) || []
   if (vars.length < 4) problems.push('Put the taste’s values in :root (--taste-ink, --taste-ground, --taste-sans, --taste-ease…), at least 4, and use them in the pieces.')
-  if (!tpls.some((t) => /^Application\\b/i.test(t.dataset.name || ''))) problems.push('No “Application · …” piece: the taste on something the source does not have.')
-  if (tpls.length < 5 || tpls.length > 10) problems.push(tpls.length + ' items; make 5–10.')
+  const named = (re) => tpls.some((t) => re.test(t.dataset.name || ''))
+  if (!named(/^Palette\\b/i)) problems.push('No “Palette · …” piece: a swatch for every colour in use, with hex, role and where it appears.')
+  if (!named(/^Fonts?\\b/i)) problems.push('No “Fonts · …” piece: a card per family with its weights and uses (skip only for a still without text).')
+  if (!named(/^Type scale\\b/i)) problems.push('No “Type scale · …” piece: every text style in use, labelled role · weight · size/line · tracking.')
+  if (!named(/^Signature\\b/i)) problems.push('No “Signature · …” piece: the moment people remember from the source, drawn at full fidelity, up to 960 wide.')
+  if (!named(/^Application\\b/i)) problems.push('No “Application · …” piece: the taste on an element the source does not have.')
+  const kind = (t) => (/^(Layout|Signature)\\b/i.exec(t.dataset.name || '') || [''])[0].toLowerCase()
+  const wide = tpls.filter((t) => +t.dataset.w > 720)
+  const bad = wide.filter((t) => !kind(t) || (kind(t) === 'signature' && +t.dataset.w > 960))
+  if (bad.length || wide.filter((t) => kind(t) === 'layout').length > 1 || wide.filter((t) => kind(t) === 'signature').length > 1) problems.push('Pieces are elements, not sections: only one Layout piece and one Signature piece (≤ 960) may be wider than 720 (' + wide.map((t) => t.id + ' ' + t.dataset.w).join(', ') + ').')
+  if (tpls.length < 6 || tpls.length > 14) problems.push(tpls.length + ' items; make 6–14.')
   const seen = new Set(), names = new Set()
   for (const t of tpls) {
     if (seen.has(t.id)) problems.push('Duplicate id: ' + t.id); seen.add(t.id)
     if (names.has(t.dataset.name)) problems.push('Duplicate name: ' + t.dataset.name); names.add(t.dataset.name)
     if (!t.dataset.w) warnings.push(t.id + ': no data-w; it falls back to 640.')
-    if (['type-scale', 'primary-button', 'reveal'].includes(t.id) && /Write the headline the way they would|Start for free|section reveal/.test(t.innerHTML + t.dataset.name)) problems.push(t.id + ': still the example from the template.')
+    if (/TEMPLATE EXAMPLE/.test(t.innerHTML)) problems.push(t.id + ': still the example from the template.')
   }
   const ctx = new OffscreenCanvas(8, 8).getContext('2d')
   const width = (f) => { ctx.font = '40px ' + f; return ctx.measureText('mmmmmmmmmmlli WQ@#gy 0123').width }
   const generic = /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-[a-z-]+|-apple-system|blinkmacsystemfont|math|emoji|inherit|initial)$/i
   const missing = new Set()
   const items = []
+  const grounds = []
+  const big = {}
+  const lum = (c) => { const m = (c || '').match(/[\\d.]+/g); if (!m || (m[3] !== undefined && +m[3] === 0)) return null; const [r, g, b] = m.map(Number); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 }
   for (const sec of document.querySelectorAll('.tc-item')) {
     const id = sec.dataset.id, tpl = document.getElementById(id), host = sec.querySelector('.tc-preview'), root = host.shadowRoot
     const src = tpl.innerHTML
@@ -501,7 +517,12 @@ const CHECK = `(async () => {
       if (urls) urls.forEach((u) => warnings.push(id + ': loads ' + u.slice(0, 90) + ' — never the source’s own images or files.'))
     }
     const hb = host.getBoundingClientRect()
-    const edge = [...root.querySelectorAll('*')].find((el) => { if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) return false; const r = el.getBoundingClientRect(); return r.width > 0 && (r.left - hb.left < 2 || hb.right - r.right < 2) })
+    // the text itself, not its box: a centred line in a full-width block is fine
+    const edge = [...root.querySelectorAll('*')].find((el) => [...el.childNodes].some((n) => {
+      if (n.nodeType !== 3 || !n.textContent.trim()) return false
+      const range = document.createRange(); range.selectNodeContents(n); const r = range.getBoundingClientRect()
+      return r.width > 0 && (r.left - hb.left < 2 || hb.right - r.right < 2)
+    }))
     if (edge) warnings.push(id + ': text touches the frame edge ("' + edge.textContent.trim().slice(0, 30) + '"); keep the source’s side margin inside the piece.')
     for (const f of fams) if (!generic.test(f) && ['monospace', 'serif'].every((b) => width('"' + f + '", ' + b) === width(b))) missing.add(f + ' (in ' + id + ')')
     const frame = sec.querySelector('.tc-frame')
@@ -509,8 +530,25 @@ const CHECK = `(async () => {
     if (/transition|animation|@keyframes/.test(src) && !/prefers-reduced-motion/.test(src)) problems.push(id + ': has motion but no prefers-reduced-motion rule.')
     if (/<(button|a |input|select|textarea)/.test(src) && !/:focus-visible/.test(src)) problems.push(id + ': interactive but no :focus-visible style.')
     if (!/:host\\s*\\{[^}]*background/.test(src)) warnings.push(id + ': :host has no background; the source’s ground is part of the taste.')
+    grounds.push(lum(getComputedStyle(host).backgroundColor))
+    // large lines, to catch the same headline shown in several pieces
+    for (const el of root.querySelectorAll('*')) {
+      const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').replace(/\s+/g, ' ').trim().toLowerCase()
+      if (own.length < 4 || parseFloat(getComputedStyle(el).fontSize) < 28) continue
+      ;(big[own] ||= new Set()).add(id)
+    }
+    const grey = [...root.querySelectorAll('*')].find((el) => {
+      const cs = getComputedStyle(el), r = el.getBoundingClientRect(), hint = (el.className + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('role') || '')).toLowerCase()
+      if (r.width < 100 || r.height < 80 || el.textContent.trim() || cs.backgroundImage !== 'none' || el.children.length > 1 || el.querySelector('svg, canvas, img, video')) return false
+      if (!/photo|image|img|picture|media|device|screen|product|hero|shot|thumb|cover/.test(hint)) return false
+      const m = cs.backgroundColor.match(/[\\d.]+/g); if (!m || (m[3] !== undefined && +m[3] === 0)) return false
+      const [r0, g0, b0] = m.map(Number), mx = Math.max(r0, g0, b0), mn = Math.min(r0, g0, b0)
+      return mx - mn < 14
+    })
+    if (grey) warnings.push(id + ': a flat grey box stands in for a picture (.' + String(grey.className).split(' ')[0] + '); draw it in the source’s colours and light.')
     items.push({ id, w: +tpl.dataset.w || 640 })
   }
+  for (const [line, ids] of Object.entries(big)) if (ids.size > 1) problems.push('“' + line + '” is a large line in ' + [...ids].join(', ') + ': each piece gets its own copy, so the canvas shows more of the taste.')
   missing.forEach((f) => problems.push('Font not loaded, falling back: ' + f + '. Add its <link> in <head> or swap it.'))
   return { problems, warnings, items, title: document.title }
 })()`
@@ -541,6 +579,20 @@ async function check(file, out) {
     }
     const errs = [...new Set(errors)]
     errs.forEach((e) => r.problems.push('Console: ' + e))
+    // the source may sit beside the canvas as source.<ext>, shown whole in one Source piece only;
+    // no other piece uses it or a crop of it, and no other picture file ships
+    const dir = dirname(resolve(file)), pic = /\.(png|jpe?g|webp|gif|avif|heic|tiff?|bmp|mp4|mov|webm)$/i, own = /^source\.[a-z0-9]+$/i
+    const html = readFileSync(resolve(file), 'utf8')
+    const extra = readdirSync(dir).filter((n) => pic.test(n) && !own.test(n))
+    const kept = readdirSync(dir).filter((n) => own.test(n))
+    if (kept.length && !(existsSync(join(dir, '.gitignore')) && /source\.\*|source\./.test(readFileSync(join(dir, '.gitignore'), 'utf8')))) r.problems.push('Add a .gitignore beside the canvas with “source.*”: the source is someone else’s work, kept for comparison, never committed.')
+    if (extra.length) r.problems.push('Picture files beside the canvas (' + extra.join(', ') + '): crops and other pictures stay in <tmp>; every picture in a piece is drawn.')
+    const used = (t) => [...t.matchAll(/(?:src=|url\()\s*["']?([^"')\s>]+)|['"]([^'"\s]+\.(?:png|jpe?g|webp|gif|avif))['"]/gi)].map((m) => m[1] || m[2]).filter((u) => u && pic.test(u) && !/^(https?:|data:)/.test(u))
+    for (const m of html.matchAll(/<template\b[^>]*\bid="([^"]+)"[^>]*\bdata-name="([^"]*)"[^>]*>([\s\S]*?)<\/template>/g)) {
+      const refs = used(m[3]); if (!refs.length) continue
+      if (!/^Source\b/i.test(m[2])) r.problems.push(m[1] + ' uses ' + refs.join(', ') + ': only the “Source · …” piece shows the source, whole; other pieces draw their pictures.')
+    }
+    for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) for (const u of used(m[1])) r.problems.push('A script loads ' + u + ': pieces draw their pictures; never crop the source.')
     failed = r.problems.length > 0
     console.log(`${r.title} · ${r.items.length} items`)
     console.log(r.problems.length ? '\nFix:\n' + r.problems.map((p) => '- ' + p).join('\n') : '\nNo problems.')
