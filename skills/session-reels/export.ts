@@ -32,6 +32,8 @@ export function moduleSource(name: string): string {
 }
 
 export function findChrome(): string | null {
+  // Windows installs, as in extract-taste's measure.mjs: per machine, then per user
+  const win = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter((d): d is string => !!d)
   const candidates = [
     process.env.CHROME_PATH,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -40,6 +42,7 @@ export function findChrome(): string | null {
     '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+    ...win.flatMap((d) => [join(d, 'Google/Chrome/Application/chrome.exe'), join(d, 'Microsoft/Edge/Application/msedge.exe'), join(d, 'BraveSoftware/Brave-Browser/Application/brave.exe')]),
   ]
   return candidates.find((p) => p && existsSync(p)) ?? null
 }

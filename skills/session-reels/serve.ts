@@ -235,7 +235,9 @@ export async function startFeed(project = '', port = 4747): Promise<Feed> {
 // The browser, if there is one to open. Never waited for: it can stay open as long as the feed.
 export function openBrowser(url: string): Promise<boolean> {
   return new Promise((ok) => {
-    const p = spawn(process.platform === 'darwin' ? '/usr/bin/open' : 'xdg-open', [url], { stdio: 'ignore', detached: true })
+    // Windows: no shell, so the link's `&` is never read as a command separator
+    const [bin, args] = process.platform === 'darwin' ? ['/usr/bin/open', [url]] : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]]
+    const p = spawn(bin, args, { stdio: 'ignore', detached: true })
     p.once('error', () => ok(false))
     p.once('spawn', () => ok(true))
     p.unref()

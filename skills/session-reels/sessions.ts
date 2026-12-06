@@ -5,7 +5,7 @@
 // are not sessions of their own.
 
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { parseSession, summarize, type Session, type SessionSummary } from './parse.ts'
 
@@ -55,7 +55,7 @@ export function fileForKey(key: string, root = PROJECTS_ROOT): string | null {
 
 // Reading every transcript takes seconds, so summaries (already redacted) are kept on disk and
 // reused while a file is unchanged. Bump VERSION when what a summary holds, or redaction, changes.
-const VERSION = 4
+const VERSION = 5
 const cacheFile = () => join(process.env.SESSION_REELS_CACHE || join(homedir(), '.cache', 'session-reels'), 'sessions.json')
 type Entry = { stamp: string; summary: Listed }
 let cache: Map<string, Entry> | null = null
@@ -110,7 +110,7 @@ export function listSessions(root = PROJECTS_ROOT): Listed[] {
         const stamp = `${st.size}:${st.mtimeMs}`
         let hit = cache.get(file)
         if (hit?.stamp !== stamp) {
-          hit = { stamp, summary: { ...summarize(parseSession(readLines(file), id, { home: homedir() })), key } }
+          hit = { stamp, summary: { ...summarize(parseSession(readLines(file), id, { home: homedir(), tmp: tmpdir() })), key } }
           changed = true
         }
         seen.set(file, hit!)
@@ -136,5 +136,5 @@ export function listSessions(root = PROJECTS_ROOT): Listed[] {
 
 export function loadSession(file: string, images = true): Session {
   const id = (file.split(sep).pop() ?? '').replace(/\.jsonl$/, '').replace(/[^\w-]/g, '').slice(0, 100)
-  return parseSession(readLines(file), id, { images, home: homedir() })
+  return parseSession(readLines(file), id, { images, home: homedir(), tmp: tmpdir() })
 }
