@@ -4,7 +4,21 @@
 // shaped like a credential) and what should not be obeyed (terminal escapes, hidden characters).
 // This is a floor, not a review: it cannot know every secret, and screenshots are not redacted.
 
-export type RedactContext = { home: string; cwd: string }
+export type RedactContext = { home: string; cwd: string; tmp?: string }
+
+// A Windows path ("C:\x" or "c:/x") with forward slashes and an upper-case drive, so one form
+// can be compared and cut. Anything else is returned as is: a POSIX name may hold a backslash.
+export const slashed = (p: string) => (/^[A-Za-z]:[\\/]/.test(p) ? p[0].toUpperCase() + p.slice(1).replace(/\\/g, '/') : p)
+
+// Every way a path can appear in text, with its separator, longest first: a Windows path is written
+// with either slash, as escaped JSON, and with either case of drive letter.
+function forms(p: string): [string, string][] {
+  if (!/^[A-Za-z]:[\\/]/.test(p)) return [[p, '/']]
+  const fwd = slashed(p)
+  const back = fwd.replace(/\//g, '\\')
+  const all: [string, string][] = [[back.replace(/\\/g, '\\\\'), '\\\\'], [back, '\\'], [fwd, '/']]
+  return all.flatMap(([f, sep]): [string, string][] => [[f, sep], [f[0].toLowerCase() + f.slice(1), sep]])
+}
 
 // Longer than anything a reel shows. Redacting only this much keeps hostile input from being slow;
 // callers cut to their own length afterwards, so a secret is never cut in half first.
@@ -82,10 +96,12 @@ export function redact(input: string, ctx: Partial<RedactContext> = {}): string 
   s = s.replace(SAID, (_, lead: string) => lead + HIDDEN).replace(BY, (_, lead: string) => lead + HIDDEN).replace(LOGIN, (_, lead: string) => lead + HIDDEN).replace(DASH_P, (_, lead: string) => lead + HIDDEN)
   s = s.replace(CODE, (_, lead: string) => lead + '•••').replace(IBAN, '•••').replace(CARD, (m) => (luhn(m) ? '•••' : m)).replace(HEX, HIDDEN).replace(NATIONAL, '•••')
   s = s.replace(IPV6, (m) => (m.split(':').length > 3 && /[0-9]/.test(m) ? '•••' : m)).replace(INTERNAL, '•••')
-  if (ctx.cwd && ctx.cwd.length > 1) s = s.split(ctx.cwd + '/').join('').split(ctx.cwd).join('.')
-  if (ctx.home && ctx.home.length > 1) s = s.split(ctx.home).join('~')
-  // Any other home directory, including ones that name the user
-  s = s.replace(/\/(?:Users|home)\/[^/\s'"`:]{1,64}/g, '~').replace(/(?<=^|[\s/'"`(])-(?:Users|home)-[^-\s/'"`]{1,64}(?=-|$|[\s/'"`)])/g, '-~').replace(/\b[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s'"`:]{1,64}/g, '~')
+  if (ctx.cwd && ctx.cwd.length > 1) for (const [p, sep] of forms(ctx.cwd)) s = s.split(p + sep).join('').split(p).join('.')
+  if (ctx.tmp && ctx.tmp.length > 1) for (const [p] of forms(ctx.tmp)) s = s.split(p).join('<tmp>')
+  if (ctx.home && ctx.home.length > 1) for (const [p] of forms(ctx.home)) s = s.split(p).join('~')
+  // Any other home directory, including ones that name the user. Windows first, so "C:/Users/x" is not left as "C:~".
+  s = s.replace(/\b[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[^\\/\s'"`:]{1,64}/g, '~').replace(/(?<=^|[\s/\\'"`(])[A-Za-z]--Users-[^-\s/\\'"`]{1,64}(?=-|$|[\s/\\'"`)])/g, '~')
+  s = s.replace(/\/(?:Users|home)\/[^/\s'"`:]{1,64}/g, '~').replace(/(?<=^|[\s/'"`(])-(?:Users|home)-[^-\s/'"`]{1,64}(?=-|$|[\s/'"`)])/g, '-~')
   s = s.replace(/\/private\/(?:tmp|var\/folders)\/[^\s'"]{0,400}/g, '<tmp>').replace(/\/var\/folders\/[^\s'"]{0,400}/g, '<tmp>')
   s = s.replace(QUERY, '$1')
   s = s.replace(EMAIL, '•••@•••').replace(PHONE, '•••').replace(IPV4, '•••').replace(UUID, (u) => u.slice(0, 8))

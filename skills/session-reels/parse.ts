@@ -4,7 +4,7 @@
 // (a dropped .jsonl) both use it. Every string that leaves here has gone through redact(), and
 // nothing about a line is trusted: one that isn't shaped as expected is skipped, never fatal.
 
-import { isSensitiveFile, MAX_TEXT, redact, type RedactContext } from './redact.ts'
+import { isSensitiveFile, MAX_TEXT, redact, slashed, type RedactContext } from './redact.ts'
 
 export type Beat =
   | { kind: 'prompt'; t: number; text: string }
@@ -153,19 +153,22 @@ const notTyped = (o: Record<string, unknown>) => {
   return !!o.isMeta || !!o.isCompactSummary || !!o.isVisibleInTranscriptOnly || o.promptSource === 'system' || (typeof origin === 'string' && origin !== 'human')
 }
 
-export type ParseOptions = { images?: boolean; home?: string }
+// tmp: the machine's temp folder, shown as <tmp> and kept offstage like /tmp
+export type ParseOptions = { images?: boolean; home?: string; tmp?: string }
 
 export function parseSession(source: Iterable<string>, id = '', opts: ParseOptions = {}): Session {
-  const ctx: RedactContext = { home: opts.home ?? '', cwd: '' }
+  const ctx: RedactContext = { home: opts.home ?? '', cwd: '', tmp: opts.tmp ?? '' }
   const r = (s: string) => redact(s, ctx)
   // Redact first, cut after: a secret cut in half no longer looks like one
   const cut = (s: string, n: number) => r(s).slice(0, n)
   // A key can span several lines of a diff, so a hunk is redacted as one text. A hunk from a
   // file that holds secrets is not shown at all.
   const redactHunk = (file: string, hunk: string[]) => (isSensitiveFile(file) ? [] : r(hunk.join('\n')).split('\n').map((l) => l.slice(0, 300)))
+  // File paths leave here with forward slashes, so everything after compares one form
   const rel = (p: string) => {
-    let f = p
-    if (ctx.cwd && f.startsWith(ctx.cwd + '/')) f = f.slice(ctx.cwd.length + 1)
+    let f = slashed(p)
+    const cwd = slashed(ctx.cwd)
+    if (cwd && f.startsWith(cwd + '/')) f = f.slice(cwd.length + 1)
     return r(f)
   }
 
@@ -360,9 +363,10 @@ export function parseSession(source: Iterable<string>, id = '', opts: ParseOptio
 
 // "/Users/x/code/my-app" -> "my-app"; worktrees and scratch dirs read as their parent. The home
 // folder itself is "home", since its name is the person's account name.
-export function projectName(cwd: string, home = ''): string {
-  if (!cwd) return 'session'
-  if (cwd === home || /^(?:\/(?:Users|home)\/[^/]+|\/root|[A-Za-z]:\\Users\\[^\\]+)[\\/]?$/.test(cwd)) return 'home'
+export function projectName(raw: string, home = ''): string {
+  if (!raw) return 'session'
+  const cwd = slashed(raw)
+  if (cwd === slashed(home) || /^(?:\/(?:Users|home)\/[^/]+|\/root|[A-Za-z]:\/Users\/[^/]+)\/?$/.test(cwd)) return 'home'
   if (/scratch/.test(cwd) && /Application Support|claude-\d+/.test(cwd)) return 'scratch'
   const wt = cwd.match(/\/([^/]+)\/\.claude\/worktrees\//)
   if (wt) return wt[1]

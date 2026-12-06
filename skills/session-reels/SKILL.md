@@ -8,8 +8,9 @@ description: Turn past coding-agent sessions into a swipeable web feed of short 
 A feed of everything you've built. **One session = one reel.** Swipe through them, replay them,
 export any of them as a video. The feed is the result; don't answer with a written summary.
 
-`R` below is `node <this folder>/reel.ts`. Needs Node 22.18+ (or 23.6+) on macOS or Linux;
-export also needs Chrome and ffmpeg.
+`R` below is `node <this folder>/reel.ts`. Needs Node 22.18+ (or 23.6+) on macOS, Linux or
+Windows; export also needs Chrome (or Edge, Brave, or `CHROME_PATH`) and ffmpeg. On Windows,
+printed commands are quoted for PowerShell.
 
 ## Do this
 
@@ -80,7 +81,9 @@ whole list and the screens, and wait for their yes** before running it again wit
 **Private:** this skill uploads nothing: transcripts are read on this machine. The agent writing notes
 does read them and look at screens, so that content goes to the model they use, as in any session. Redaction is a backstop that
 misses things, and **screens are not redacted**: the review is the protection. Never upload a reel,
-a screen or a transcript yourself; sharing is the person's choice.
+a screen or a transcript yourself; sharing is the person's choice. Notes, the cache and digest
+screens are written owner-only on macOS and Linux. Windows has no such modes: they are as private as
+the folders holding them, the profile for notes and cache, and the temp folder (`TEMP`) for screens.
 
 **Files:** `parse` (transcript → session) → `storyboard` (the edit) → `render` (a frame at time t),
 shown by `page` + `serve`, checked by `review`, exported by `export`. Reuse them; don't rewrite

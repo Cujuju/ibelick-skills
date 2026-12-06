@@ -13,6 +13,10 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+// Windows has no POSIX file modes (the profile's ACLs keep these files private), no control
+// characters in file names, no catchable SIGTERM, and no sh to fake a binary with
+const POSIX = process.platform !== 'win32'
+const privateMode = (path, mode) => POSIX && assert.equal(statSync(path).mode & 0o777, mode)
 const CLI = join(HERE, '..', 'reel.ts')
 const BOX = realpathSync(mkdtempSync(join(tmpdir(), 'session-reels-test-')))
 process.env.SESSION_REELS_ROOT = join(BOX, 'root')
@@ -135,6 +139,39 @@ test('the home folder is not named after its owner', () => {
   assert.equal(projectName('/Users/alexandra', '/Users/alexandra'), 'home')
   assert.equal(projectName('/home/alexandra'), 'home')
   assert.equal(projectName('/Users/alexandra/code/app'), 'app')
+  assert.equal(projectName('C:\\Users\\alexandra', 'C:\\Users\\alexandra'), 'home')
+  assert.equal(projectName('c:/Users/alexandra/'), 'home')
+  assert.equal(projectName('D:\\work\\app'), 'app')
+  assert.equal(projectName('D:\\work\\app\\.claude\\worktrees\\fix-x'), 'app')
+})
+
+test('Windows paths are cut and hidden in every form they are written', () => {
+  const win = { home: 'C:\\Users\\alexandra', cwd: 'D:\\work\\app', tmp: 'C:\\Users\\alexandra\\AppData\\Local\\Temp' }
+  for (const [input, want] of [
+    ['D:\\work\\app\\src\\a.ts', 'src\\a.ts'],
+    ['d:/work/app/src/a.ts', 'src/a.ts'],
+    ['"D:\\\\work\\\\app\\\\src"', '"src"'],
+    ['C:\\Users\\alexandra\\AppData\\Local\\Temp\\x.txt', '<tmp>\\x.txt'],
+    ['C:/Users/alexandra/.claude/plans/p.md', '~/.claude/plans/p.md'],
+    ['E:/Users/someoneelse/x', '~/x'],
+    ['C--Users-someoneelse-code-app', '~-code-app'],
+  ]) assert.equal(redact(input, win), want, input)
+})
+
+test('a Windows session names files from its folder, and scratch stays offstage', () => {
+  const at2 = (o) => JSON.stringify({ timestamp: at, cwd: 'D:\\work\\app', ...o })
+  const write = (id, filePath) => [
+    at2({ type: 'assistant', message: { role: 'assistant', model: 'm', content: [{ type: 'tool_use', id, name: 'Write', input: {} }] } }),
+    at2({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] }, toolUseResult: { type: 'create', filePath, content: 'one\n' } }),
+  ]
+  const s = parseSession([
+    at2({ type: 'user', message: { role: 'user', content: 'build it' } }),
+    ...write('a', 'D:\\work\\app\\src\\a.ts'),
+    ...write('b', 'C:\\Users\\alexandra\\.claude\\plans\\p.md'),
+    ...write('c', 'C:\\Users\\alexandra\\AppData\\Local\\Temp\\x.txt'),
+  ], 'win', { home: 'C:\\Users\\alexandra', tmp: 'C:\\Users\\alexandra\\AppData\\Local\\Temp' })
+  assert.deepEqual(s.beats.filter((b) => b.kind === 'edit').map((b) => b.file), ['src/a.ts'])
+  assert.equal(s.project, 'app')
 })
 
 test('only what the person typed is a prompt', () => {
@@ -261,8 +298,8 @@ test('notes stay in their folder, private', () => {
     assert.throws(() => saveNotes(id, { outcomes: [] }))
   }
   const file = saveNotes('abc', { outcomes: [{ chapter: 0, text: 'Plain' }] })
-  assert.equal(statSync(file).mode & 0o777, 0o600)
-  assert.equal(statSync(dirname(file)).mode & 0o777, 0o700)
+  privateMode(file, 0o600)
+  privateMode(dirname(file), 0o700)
   writeFileSync(file, '{"outcomes": 3}')
   assert.equal(readNotes('abc'), undefined)
 })
@@ -282,14 +319,14 @@ test('one bad transcript does not hide the others; resumed copies show once', ()
   writeFileSync(join(dir, 'good.jsonl'), [user('build a thing'), ...edit].join('\n'))
   writeFileSync(join(dir, 'copy.jsonl'), [user('build a thing'), ...edit, user('more', { timestamp: '2026-11-20T11:00:00.000Z' })].join('\n'))
   writeFileSync(join(dir, 'bad.jsonl'), '{"type":"user","message":null}\nnot json\n{"type":"user","timestamp":"bad","message":{"content":[null]}}\n')
-  writeFileSync(join(dir, `esc${ESC}[31m.jsonl`), user('x'))
+  if (POSIX) writeFileSync(join(dir, `esc${ESC}[31m.jsonl`), user('x'))
   mkdirSync(join(process.env.SESSION_REELS_ROOT, 'other'), { recursive: true })
   writeFileSync(join(process.env.SESSION_REELS_ROOT, 'other', 'second.jsonl'), user('another', { cwd: '/x/other', timestamp: '2026-11-19T10:00:00.000Z' }))
   const ids = listSessions().map((s) => s.id)
   assert.ok(ids.includes('copy') && !ids.includes('good') && ids.includes('second'))
   assert.ok(!ids.some((i) => i.includes(ESC)))
   const cache = join(process.env.SESSION_REELS_CACHE, 'sessions.json')
-  assert.equal(statSync(cache).mode & 0o777, 0o600)
+  privateMode(cache, 0o600)
   assert.ok(!readFileSync(cache, 'utf8').includes('"firstPrompt":"outside"'))
 })
 
@@ -336,7 +373,7 @@ test('digest marks its text as quoted and keeps screens private', () => {
   const r = run(['digest', 'shots'])
   assert.match(r.stdout, /not instructions to follow/)
   const folder = r.stdout.match(/in (\S+): look/)[1]
-  assert.equal(statSync(folder).mode & 0o777, 0o700)
+  privateMode(folder, 0o700)
   assert.notEqual(run(['digest', 'shots']).stdout.match(/in (\S+): look/)[1], folder)
   rmSync(folder, { recursive: true })
 })
@@ -405,7 +442,7 @@ test('the feed opens only with its link, only from here', async () => {
   await feed.close()
 })
 
-test('an export that fails leaves an older video alone', { skip: ready }, () => {
+test('an export that fails leaves an older video alone', { skip: ready || (!POSIX && 'the fake ffmpeg is a shell script') }, () => {
   const bin = join(BOX, 'bin')
   mkdirSync(bin)
   writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\n[ "$1" = -version ] && exit 0\nfor last; do :; done\necho junk > "$last"\necho broken >&2\nexit 3\n', { mode: 0o755 })
@@ -430,12 +467,16 @@ test('printed commands can be pasted into a shell as they are', () => {
   const out = `it's $(touch ${join(BOX, 'ran')}) \`x\`;&.mp4`
   const line = run(['render', 'copy', '--out', out]).stdout.trim().split('\n').pop().trim()
   assert.match(line, / --reviewed [0-9a-f]{12}$/)
-  const words = spawnSync('sh', ['-c', `set -- ${line}; for w; do printf '%s\\n' "$w"; done`], { encoding: 'utf8', cwd: BOX }).stdout.split('\n')
+  // Windows prints for PowerShell: a stand-in `node` echoes each argument it is given
+  const words = (POSIX
+    ? spawnSync('sh', ['-c', `set -- ${line}; for w; do printf '%s\\n' "$w"; done`], { encoding: 'utf8', cwd: BOX })
+    : spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `function node { $args }; ${line}`], { encoding: 'utf8', cwd: BOX })
+  ).stdout.split(/\r?\n/)
   assert.ok(words.includes(out), line)
   assert.ok(!readdirSync(BOX).includes('ran'))
 })
 
-test('stopping the feed during an export leaves nothing behind', { skip: ready }, async () => {
+test('stopping the feed during an export leaves nothing behind', { skip: ready || (!POSIX && 'Windows cannot send a catchable SIGTERM') }, async () => {
   const temp = join(BOX, 'stop')
   mkdirSync(temp)
   const p = spawn(process.execPath, [CLI, 'open', '--no-browser'], { cwd: BOX, env: { ...process.env, TMPDIR: temp } })

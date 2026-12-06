@@ -23,10 +23,13 @@ import { chapters, fmtDuration, storyboard, type Notes } from './storyboard.ts'
 // How to call this script from where the person is, wherever the skill is installed
 const HERE_FILE = fileURLToPath(import.meta.url)
 const REL = relative(process.cwd(), HERE_FILE)
-// Printed commands are copied into a shell, so each word is quoted unless it is plain
-const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`)
+// Printed commands are copied into a shell, so each word is quoted unless it is plain. Windows
+// means PowerShell: a backslash is plain, a quote inside quotes is doubled, and `~` is not expanded.
+const WINDOWS = process.platform === 'win32'
+const PLAIN = WINDOWS ? /^[\w@%+=:,./\\-]+$/ : /^[\w@%+=:,./-]+$/
+const quote = (s: string) => (PLAIN.test(s) ? s : WINDOWS ? `'${s.replace(/'/g, "''")}'` : `'${s.replace(/'/g, `'\\''`)}'`)
 const SHORT = HERE_FILE.replace(homedir(), '~')
-const SELF = `node ${!REL.startsWith('..') ? quote(REL) : /^~[\w@%+=:,./-]+$/.test(SHORT) ? SHORT : quote(HERE_FILE)}`
+const SELF = `node ${!REL.startsWith('..') ? quote(REL) : !WINDOWS && /^~[\w@%+=:,./-]+$/.test(SHORT) ? SHORT : quote(HERE_FILE)}`
 // Anything unexpected ends with one line, not a stack trace
 process.on('uncaughtException', (e) => {
   console.error(redact(e.message.split('\n')[0], { home: homedir() }))
